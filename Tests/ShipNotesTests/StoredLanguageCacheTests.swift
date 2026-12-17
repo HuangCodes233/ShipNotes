@@ -26,8 +26,11 @@ struct StoredLanguageCacheTests {
         let cache = StoredLanguageCache(key: key)
         #expect(cache.value(in: defaults) == "")
         let key = key
-        nonisolated(unsafe) let store = defaults
-        await Task.detached { store.set("zh-Hans", forKey: key) }.value
+        // UserDefaults is thread-safe but not `Sendable`. A box states that
+        // explicitly; `nonisolated(unsafe) let` is not accepted for a
+        // detached-task capture by the Swift compiler in Xcode 26.3.
+        let store = UncheckedSendableDefaults(value: defaults)
+        await Task.detached { store.value.set("zh-Hans", forKey: key) }.value
         #expect(cache.value(in: defaults) == "zh-Hans")
     }
 
@@ -50,4 +53,8 @@ struct StoredLanguageCacheTests {
             #expect(L("Apps") == "应用")
         }
     }
+}
+
+private struct UncheckedSendableDefaults: @unchecked Sendable {
+    let value: UserDefaults
 }

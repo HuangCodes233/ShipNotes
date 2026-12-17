@@ -471,8 +471,11 @@ struct ScreenshotAIMatchingTests {
         let state = makeState(vision: vision, locales: ["ja", "ko"])
         let candidates = scanUnassigned(13, into: state)
         vision.localeByBatch = [candidates[0]: "ja", candidates[12]: "ko"]
-        // The first batch only answers after the second finished, which is
-        // possible only when both are in flight together.
+        // The two batches may reach the service in either order. Each waits
+        // for the other, so they must overlap whichever arrives first: the
+        // second does not answer until the first was sent, and the first only
+        // answers after the second finished.
+        vision.holds[candidates[12]] = .untilSent(candidates[0])
         vision.holds[candidates[0]] = .untilFinished(candidates[12])
 
         await state.classifyScreenshotsWithAI()
