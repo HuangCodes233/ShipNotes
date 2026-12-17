@@ -10,12 +10,7 @@ struct WorkspaceView: View {
 
     var body: some View {
         if state.selectedAppId == nil {
-            ContentUnavailableView {
-                Label(L("Select an App"), systemImage: "hand.point.up.left")
-            } description: {
-                Text(L("Choose an app from the sidebar to manage its release notes."))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            SelectAppEmptyState(description: L("Choose an app from the sidebar to manage its release notes."))
         } else {
             mainWorkspace
         }

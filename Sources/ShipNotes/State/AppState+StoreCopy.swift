@@ -31,16 +31,19 @@ extension AppState {
             field.isURLField
             ? text.trimmingCharacters(in: .whitespacesAndNewlines)
             : text
-        storeCopyLocales[index].localMetadata.setValue(normalized, for: field)
-        recalculateStoreCopy(at: index)
+        // One write per edit: see `updateLocalText`.
+        var row = storeCopyLocales[index]
+        row.localMetadata.setValue(normalized, for: field)
+        storeCopyLocales[index] = recalculatedStoreCopy(row)
         scheduleWorkspaceDraftSave()
     }
 
     func revertStoreCopyToRemote(_ locale: String) {
         guard allowWorkspaceMutation() else { return }
         guard let index = storeCopyLocales.firstIndex(where: { $0.locale == locale }) else { return }
-        storeCopyLocales[index].localMetadata = storeCopyLocales[index].remoteMetadata ?? .empty
-        recalculateStoreCopy(at: index)
+        var row = storeCopyLocales[index]
+        row.localMetadata = row.remoteMetadata ?? .empty
+        storeCopyLocales[index] = recalculatedStoreCopy(row)
         scheduleWorkspaceDraftSave()
     }
 
@@ -86,8 +89,9 @@ extension AppState {
                         merged.setValue(optimized.value(for: field), for: field)
                     }
                 }
-                self.storeCopyLocales[index].localMetadata = merged
-                self.recalculateStoreCopy(at: index)
+                var row = self.storeCopyLocales[index]
+                row.localMetadata = merged
+                self.storeCopyLocales[index] = self.recalculatedStoreCopy(row)
                 self.scheduleWorkspaceDraftSave()
                 self.clearLastErrorPreservingWorkspaceDraftError()
             } catch {
@@ -424,8 +428,9 @@ extension AppState {
             guard !partial.isEmpty else { continue }
             importedLocales.append(locale)
             if let index = storeCopyLocales.firstIndex(where: { $0.locale == locale }) {
-                storeCopyLocales[index].localMetadata = partial.applying(to: storeCopyLocales[index].localMetadata)
-                recalculateStoreCopy(at: index)
+                var row = storeCopyLocales[index]
+                row.localMetadata = partial.applying(to: row.localMetadata)
+                storeCopyLocales[index] = recalculatedStoreCopy(row)
             } else {
                 let remote = remoteNotesByLocale[locale]
                 let metadata = partial.applying(to: remote?.storeMetadata ?? .empty)
@@ -456,44 +461,39 @@ extension AppState {
         localMetadata: StoreMetadataFields,
         remoteNote: RemoteLocaleNote?
     ) -> StoreCopyLocale {
-        let remoteMetadata = remoteNote?.storeMetadata
-        let issues = validateStoreMetadata(localMetadata)
-        let changedCount = StoreCopyField.allCases.filter { field in
-            field.isVersionLocalizationField
-                && localMetadata.value(for: field) != (remoteMetadata?.value(for: field) ?? "")
-        }.count
-        let status = computeStoreCopyStatus(
-            localMetadata: localMetadata,
-            remoteMetadata: remoteMetadata,
-            changedFieldCount: changedCount,
-            issues: issues
-        )
-        return StoreCopyLocale(
-            locale: locale,
-            remoteLocalizationId: remoteNote?.localizationId,
-            localMetadata: localMetadata,
-            remoteMetadata: remoteMetadata,
-            status: status,
-            changedFieldCount: changedCount,
-            validationIssues: issues
-        )
+        recalculatedStoreCopy(
+            StoreCopyLocale(
+                locale: locale,
+                remoteLocalizationId: remoteNote?.localizationId,
+                localMetadata: localMetadata,
+                remoteMetadata: remoteNote?.storeMetadata,
+                status: .missing,
+                changedFieldCount: 0
+            ))
     }
 
-    func recalculateStoreCopy(at index: Int) {
-        let row = storeCopyLocales[index]
+    /// Pure: `row` with validation, changed-field count and status recomputed
+    /// for its current metadata. Callers store the result with a single write.
+    func recalculatedStoreCopy(_ row: StoreCopyLocale) -> StoreCopyLocale {
+        var row = row
         let issues = validateStoreMetadata(row.localMetadata)
         let changedCount = StoreCopyField.allCases.filter { field in
             field.isVersionLocalizationField
                 && row.localMetadata.value(for: field) != (row.remoteMetadata?.value(for: field) ?? "")
         }.count
-        storeCopyLocales[index].validationIssues = issues
-        storeCopyLocales[index].changedFieldCount = changedCount
-        storeCopyLocales[index].status = computeStoreCopyStatus(
+        row.status = computeStoreCopyStatus(
             localMetadata: row.localMetadata,
             remoteMetadata: row.remoteMetadata,
             changedFieldCount: changedCount,
             issues: issues
         )
+        row.validationIssues = issues
+        row.changedFieldCount = changedCount
+        return row
+    }
+
+    func recalculateStoreCopy(at index: Int) {
+        storeCopyLocales[index] = recalculatedStoreCopy(storeCopyLocales[index])
     }
 
     func validateStoreMetadata(_ metadata: StoreMetadataFields) -> [StoreCopyIssue] {
@@ -509,15 +509,19 @@ extension AppState {
 
         for field in StoreCopyField.allCases {
             let value = metadata.value(for: field)
-            if let limit = field.limit, value.count > limit {
-                issues.append(
-                    .init(
-                        field: field,
-                        severity: .error,
-                        message: L(
-                            "%1$@ exceeds App Store limit of %2$d characters (currently %3$d)", field.title, limit,
-                            value.count)
-                    ))
+            // Count once: grapheme counting is O(n) (descriptions run to 4000).
+            if let limit = field.limit {
+                let count = value.count
+                if count > limit {
+                    issues.append(
+                        .init(
+                            field: field,
+                            severity: .error,
+                            message: L(
+                                "%1$@ exceeds App Store limit of %2$d characters (currently %3$d)", field.title,
+                                limit, count)
+                        ))
+                }
             }
             if !field.isURLField, validator.containsMarkdown(value) {
                 issues.append(
@@ -696,24 +700,23 @@ extension AppState {
                     remoteNotesByLocale[locale] = remote
                     applyRemoteIdentity(remote)
                     if let updatedIndex = storeCopyLocales.firstIndex(where: { $0.locale == locale }) {
-                        storeCopyLocales[updatedIndex].remoteLocalizationId = remote.localizationId
-                        storeCopyLocales[updatedIndex].remoteMetadata = remote.storeMetadata
+                        var row = storeCopyLocales[updatedIndex]
+                        row.remoteLocalizationId = remote.localizationId
+                        row.remoteMetadata = remote.storeMetadata
                         // A version-localization response does not contain app-info fields.
                         // Preserve those drafts, and any edits made during the request.
                         for field in StoreCopyField.allCases where field.isVersionLocalizationField {
-                            if storeCopyLocales[updatedIndex].localMetadata.value(for: field)
-                                == plan.metadata.value(for: field)
-                            {
-                                storeCopyLocales[updatedIndex].localMetadata.setValue(
-                                    remote.storeMetadata.value(for: field), for: field)
+                            if row.localMetadata.value(for: field) == plan.metadata.value(for: field) {
+                                row.localMetadata.setValue(remote.storeMetadata.value(for: field), for: field)
                             }
                         }
-                        recalculateStoreCopy(at: updatedIndex)
-                        if storeCopyLocales[updatedIndex].changedFieldCount == 0,
-                            storeCopyLocales[updatedIndex].validationIssues.allSatisfy({ $0.severity != .error })
+                        row = recalculatedStoreCopy(row)
+                        if row.changedFieldCount == 0,
+                            row.validationIssues.allSatisfy({ $0.severity != .error })
                         {
-                            storeCopyLocales[updatedIndex].status = .synced
+                            row.status = .synced
                         }
+                        storeCopyLocales[updatedIndex] = row
                     }
                     results[locale] = .succeeded
                     scheduleWorkspaceDraftSave()
@@ -801,12 +804,14 @@ extension AppState {
             )
             applyRemoteIdentity(remote)
             if let updatedIndex = storeCopyLocales.firstIndex(where: { $0.locale == locale }) {
-                storeCopyLocales[updatedIndex].remoteLocalizationId = remote.localizationId
-                storeCopyLocales[updatedIndex].remoteMetadata = remoteMetadata
-                recalculateStoreCopy(at: updatedIndex)
-                if storeCopyLocales[updatedIndex].changedFieldCount == 0 {
-                    storeCopyLocales[updatedIndex].status = .synced
+                var row = storeCopyLocales[updatedIndex]
+                row.remoteLocalizationId = remote.localizationId
+                row.remoteMetadata = remoteMetadata
+                row = recalculatedStoreCopy(row)
+                if row.changedFieldCount == 0 {
+                    row.status = .synced
                 }
+                storeCopyLocales[updatedIndex] = row
             }
             clearLastErrorPreservingWorkspaceDraftError()
             scheduleWorkspaceDraftSave()

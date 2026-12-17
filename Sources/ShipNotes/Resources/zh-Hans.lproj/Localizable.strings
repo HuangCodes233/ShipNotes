@@ -54,6 +54,7 @@
 "Connect App Store Connect before creating a version." = "请先连接 App Store Connect，再创建版本。";
 "Screenshot upload is already in progress." = "截图上传正在进行中。";
 "No uploadable screenshots found." = "没有可上传的截图。";
+"All selected screenshot sets already match App Store Connect. Nothing to upload." = "所选截图组均已与 App Store Connect 一致，无需上传。";
 "No screenshots imported." = "尚未导入截图。";
 "Every uploadable locale has blocking screenshot issues." = "所有可上传语言都有阻断性截图问题。";
 "%@ has blocking screenshot issues." = "%@ 还有阻断性的截图问题。";
@@ -614,6 +615,7 @@
 "Uploading %1$@ · %2$@ (%3$d/%4$d)…" = "正在上传 %1$@ · %2$@（%3$d/%4$d）…";
 "Uploading %1$@ · %2$@ · %3$d screenshot(s) · locale %4$d/%5$d…" = "正在上传 %1$@ · %2$@ · %3$d 张截图 · 语言 %4$d/%5$d…";
 "Will replace %1$d screenshot set(s). For each set, delete old screenshots and confirm it is empty before uploading new ones (%2$d remote, %3$d local). If upload fails, the set may be empty or incomplete." = "将替换 %1$d 组截图。每组先删除旧图并确认清空，再上传新图（共 %2$d 张线上截图、%3$d 张本地截图）。上传失败时，该组可能为空或不完整。";
+"%d screenshot set(s) already match App Store Connect and will be skipped." = "%d 组截图已与 App Store Connect 一致，将跳过。";
 
 "Only %d of %d keywords were confirmed created. Refresh the keyword list before retrying." = "仅确认创建了 %d 个关键词（共 %d 个）。请刷新关键词列表后再重试。";
 
@@ -642,6 +644,8 @@
 "Connected to App Store Connect" = "已连接 App Store Connect";
 "Connection test passed" = "连接测试通过";
 "Using mock sample data" = "正在使用示例数据";
+"Connecting to App Store Connect…" = "正在连接 App Store Connect…";
+"Loading your apps. This usually takes a few seconds." = "正在加载你的应用，通常只需几秒钟。";
 "Connected to Apple Ads" = "已连接 Apple Ads";
 "Using sample Apple Ads data" = "正在使用 Apple Ads 示例数据";
 "Over character limit" = "超出字符数上限";

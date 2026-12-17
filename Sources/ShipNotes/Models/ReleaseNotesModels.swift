@@ -69,11 +69,39 @@ struct LocaleNote: Identifiable, Hashable, Sendable {
     let locale: String
     var localPath: URL?
     var remoteLocalizationId: String?
-    var localText: String
+    /// Every assignment (including in-place mutation) recounts `length`, so
+    /// the cached count can never disagree with the text.
+    var localText: String {
+        didSet { length = localText.count }
+    }
     var remoteText: String?
     var status: LocaleStatus
     var diffSummary: DiffSummary?
     var validationIssues: [ValidationIssue] = []
 
-    var length: Int { localText.count }
+    /// Character (grapheme) count of `localText`, computed once per text
+    /// change. Tables and the editor read it on every render, and counting
+    /// graphemes is O(n) on up to 4000 characters.
+    private(set) var length: Int
+
+    init(
+        locale: String,
+        localPath: URL? = nil,
+        remoteLocalizationId: String? = nil,
+        localText: String,
+        remoteText: String? = nil,
+        status: LocaleStatus,
+        diffSummary: DiffSummary? = nil,
+        validationIssues: [ValidationIssue] = []
+    ) {
+        self.locale = locale
+        self.localPath = localPath
+        self.remoteLocalizationId = remoteLocalizationId
+        self.localText = localText
+        self.remoteText = remoteText
+        self.status = status
+        self.diffSummary = diffSummary
+        self.validationIssues = validationIssues
+        self.length = localText.count
+    }
 }

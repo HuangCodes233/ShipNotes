@@ -45,6 +45,10 @@ struct NovemberWorkflowRegressionTests {
         service.buildGate = gate
         let loading = Task { await state.selectLiveVersion("B", resetSource: true) }
         await gate.waitUntilEntered()
+        // The build lookup now starts alongside the localizations fetch, so
+        // entering it no longer implies B's draft is restored. Edit in the
+        // window this test covers: draft restored, build still pending.
+        #expect(await waitUntil { state.localeNotes.first?.localText == "Saved B draft" })
         state.updateLocalText(for: "en-US", text: "Newest typed B text")
         state.persistWorkspaceDraftsNow()
         await gate.release()

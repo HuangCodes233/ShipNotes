@@ -475,10 +475,15 @@ extension AppState {
             let fetchedApps = try await service.fetchApps()
             guard isCurrentConnection() else { return false }
             let previouslySelected = selectedAppId
-            apps = fetchedApps
+            // Same account, so icons already resolved for it stay valid; carry
+            // them over until the new lookup lands instead of blinking off.
+            apps = isUsingMockData ? fetchedApps : Self.carryingOverIconURLs(from: apps, to: fetchedApps)
+            // Leaving sample data changes the draft account key.
+            if isUsingMockData { saveCurrentWorkspaceDraft() }
             isUsingMockData = false
             connectionStatus = "Connected to App Store Connect"
             clearLastErrorPreservingWorkspaceDraftError()
+            startAppIconLookup(service: service)
 
             // Keep the user on whatever app they had selected if it still
             // exists after the refresh; only fall back to the first app (or
@@ -502,6 +507,55 @@ extension AppState {
             guard isCurrentConnection() else { return false }
             handleError(error)
             return false
+        }
+    }
+
+    /// Resolve icons for the installed app list in the background. The list
+    /// is usable without them; they merge in by app id when they arrive.
+    func startAppIconLookup(service: any AppStoreConnectServicing) {
+        appIconLookupTask?.cancel()
+        let appIds = apps.map(\.id)
+        guard !appIds.isEmpty else {
+            appIconLookupTask = nil
+            return
+        }
+        let connectionRequestID = appStoreConnectionRequestID
+        let accountID = workspaceDraftAccountID
+        appIconLookupTask = Task {
+            let iconURLs = await service.fetchAppIconURLs(forAppIds: appIds)
+            guard !Task.isCancelled else { return }
+            mergeAppIconURLs(iconURLs, connectionRequestID: connectionRequestID, accountID: accountID)
+        }
+    }
+
+    /// Apply looked-up icons only to the connection that asked for them, and
+    /// only to apps that are still listed. A late result after an account
+    /// switch, a sample-data fallback or a refresh that dropped apps must not
+    /// decorate the wrong list.
+    func mergeAppIconURLs(_ iconURLs: [String: URL], connectionRequestID: UUID?, accountID: String?) {
+        guard !iconURLs.isEmpty, !isUsingMockData,
+            appStoreConnectionRequestID == connectionRequestID, workspaceDraftAccountID == accountID
+        else { return }
+        var updated = apps
+        var changed = false
+        for index in updated.indices {
+            guard let url = iconURLs[updated[index].id], updated[index].iconURL != url else { continue }
+            updated[index].iconURL = url
+            changed = true
+        }
+        // One assignment, so observers see one list change, not one per icon.
+        if changed { apps = updated }
+    }
+
+    static func carryingOverIconURLs(from previous: [AppRecord], to fetched: [AppRecord]) -> [AppRecord] {
+        let knownIcons = Dictionary(
+            previous.compactMap { app in app.iconURL.map { (app.id, $0) } },
+            uniquingKeysWith: { first, _ in first })
+        guard !knownIcons.isEmpty else { return fetched }
+        return fetched.map { app in
+            var app = app
+            if app.iconURL == nil { app.iconURL = knownIcons[app.id] }
+            return app
         }
     }
 
@@ -606,6 +660,7 @@ extension AppState {
         appStoreService = service ?? AppStoreConnectClient(credentials: credentials)
         credentialSummary = credentials.summary
         isUsingMockData = false
+        isRestoringSavedConnection = false
         accounts = [account(from: credentials)]
     }
 
@@ -712,6 +767,9 @@ extension AppState {
             if let preferred, preferred.id != currentVersionId {
                 await selectLiveVersion(preferred.id, resetSource: true)
             } else {
+                // Only reached with no preferred version, or the current one:
+                // clearing a vanished selection must capture pending edits first.
+                if preferred?.id != currentVersionId { saveCurrentWorkspaceDraft() }
                 selectedVersionId = preferred?.id
                 if let versionId = selectedVersionId {
                     await refreshAttachedBuild(versionId: versionId, surfaceErrors: true)
@@ -751,6 +809,15 @@ extension AppState {
             selectedLocale = nil
         }
 
+        // The attached-build lookup runs alongside the localizations fetch
+        // (an unstructured task, not `async let`: see
+        // loadBuildsForSelectedVersion). Its success is cached right away,
+        // keyed by version id, so a result for a version that is no longer
+        // selected is harmless. Its error is surfaced only below, after the
+        // localizations succeeded and the version is still selected, so the
+        // two requests cannot overwrite each other's banner.
+        let attachedBuildTask = startAttachedBuildLookup(service: service, versionId: id)
+
         do {
             let remoteNotes = try await service.fetchLocalizations(versionId: id)
             guard selectedAppId == requestedAppId, selectedVersionId == requestedVersionId else { return }
@@ -764,17 +831,54 @@ extension AppState {
             // awaited build lookup to edits from any shared window.
             restoreCurrentWorkspaceDraft()
             refreshRemoteScreenshotCountsIfNeeded()
-            await refreshAttachedBuild(versionId: id, surfaceErrors: true)
+            let attachedBuildResult = await attachedBuildTask.value
+            guard selectedAppId == requestedAppId, selectedVersionId == requestedVersionId else { return }
+            switch attachedBuildResult {
+            case .success: clearLastErrorPreservingWorkspaceDraftError()
+            case .failure(let error): handleError(error)
+            }
         } catch {
             guard selectedAppId == requestedAppId, selectedVersionId == requestedVersionId else { return }
             handleError(error)
         }
     }
 
+    /// Fetches the build attached to `versionId` and caches it. Errors are
+    /// returned, not surfaced, so the caller decides whether they still apply.
+    private func startAttachedBuildLookup(
+        service: any AppStoreConnectServicing,
+        versionId: String
+    ) -> Task<Result<Build?, Error>, Never> {
+        isLoadingBuilds = true
+        return Task {
+            let result = await captureAsyncResult {
+                try await service.fetchAttachedBuild(versionId: versionId)
+            }
+            isLoadingBuilds = false
+            if case .success(let attached) = result {
+                if let attached {
+                    attachedBuildByVersion[versionId] = attached
+                } else {
+                    attachedBuildByVersion.removeValue(forKey: versionId)
+                }
+            }
+            return result
+        }
+    }
+
     func bootstrapForLaunch() async {
         guard !hasBootstrappedForLaunch else { return }
         hasBootstrappedForLaunch = true
-        bootstrapWithMockData()
+        // A returning user would otherwise watch sample apps and a MOCK badge
+        // for the first seconds of every launch before their account swaps
+        // in. With the saved-credentials hint, show a neutral connecting state
+        // instead; any path that ends without a live account falls back to
+        // sample data exactly as before.
+        if hasSavedAppStoreConnectCredentials {
+            beginRestoringSavedConnection()
+        } else {
+            bootstrapWithMockData()
+        }
         Task {
             await reloadAIServiceFromKeychainInBackground(allowsAuthenticationUI: false)
         }
@@ -792,6 +896,11 @@ extension AppState {
     func bootstrapLiveClientFromKeychainInBackground() async {
         let requestID = UUID()
         appStoreConnectionRequestID = requestID
+        // Every exit below that did not install a live account ends the
+        // connecting state with today's fallback: sample data, keeping any
+        // error the attempt surfaced. A no-op when launch already showed
+        // sample data, or when a newer connection installed an account.
+        defer { finishRestoringSavedConnectionWithSampleData() }
         let store = credentialStore
         let loadResult = await Task.detached(priority: .userInitiated) { () -> CredentialLoadResult in
             do {
@@ -812,9 +921,65 @@ extension AppState {
                 }
                 return
             }
-            guard let credentials else { return }
+            guard let credentials else {
+                // The Keychain item is gone (deleted outside the app, or a
+                // fresh Keychain): stop promising a connection next launch.
+                hasSavedAppStoreConnectCredentials = false
+                return
+            }
             _ = await connectCandidateCredentials(credentials, persist: false, requestID: requestID)
         }
+    }
+
+    /// Non-secret hint, stored in `defaults`, that the Keychain holds App
+    /// Store Connect credentials. Only decides what launch shows first; the
+    /// Keychain stays the source of truth.
+    var hasSavedAppStoreConnectCredentials: Bool {
+        get { defaults.bool(forKey: SettingsKey.hasSavedAppStoreConnectCredentials) }
+        set {
+            if newValue {
+                defaults.set(true, forKey: SettingsKey.hasSavedAppStoreConnectCredentials)
+            } else {
+                defaults.removeObject(forKey: SettingsKey.hasSavedAppStoreConnectCredentials)
+            }
+        }
+    }
+
+    /// Launch state for a returning user: no sample data, no account, an
+    /// empty app list and a neutral status until the saved connection either
+    /// installs or falls back to sample data.
+    func beginRestoringSavedConnection() {
+        guard allowWorkspaceMutation() else { return }
+        // Normally runs before any workspace loads; if one is open, its
+        // pending edits are captured before the account and selection clear.
+        saveCurrentWorkspaceDraft()
+        appIconLookupTask?.cancel()
+        appIconLookupTask = nil
+        // No live service and no sample service: nothing can sync or load
+        // while connecting, and every mutating entry point needs a selection,
+        // which stays nil. `isUsingMockData` keeps its "no live account"
+        // value, so the draft account is "sample" with no key to capture.
+        appStoreService = nil
+        isUsingMockData = true
+        isRestoringSavedConnection = true
+        connectionStatus = "Connecting to App Store Connect…"
+        credentialSummary = nil
+        accounts = []
+        apps = []
+        versionsByApp = [:]
+        selectedAppId = nil
+        selectedVersionId = nil
+        resetWorkspaceSelection()
+        resetScreenshotWorkspace()
+    }
+
+    func finishRestoringSavedConnectionWithSampleData() {
+        guard isRestoringSavedConnection else { return }
+        // Sample setup does not touch the banner today, but keep the failed
+        // connection's message explicitly: it is why the user sees samples.
+        let error = lastError
+        bootstrapWithMockData()
+        if lastError == nil { lastError = error }
     }
 
     func bootstrapWithMockData() {
@@ -824,6 +989,9 @@ extension AppState {
         // code path. `isUsingMockData` still gates UI that must not hit Apple.
         appStoreService = SampleAppStoreConnectService()
         isUsingMockData = true
+        isRestoringSavedConnection = false
+        appIconLookupTask?.cancel()
+        appIconLookupTask = nil
         isLoadingRemote = false
         isSyncing = false
         syncActivityToken = nil
@@ -905,34 +1073,48 @@ extension AppState {
         guard allowWorkspaceMutation() else { return false }
         let requestID = suppliedRequestID ?? UUID()
         appStoreConnectionRequestID = requestID
-        let candidate = suppliedService ?? AppStoreConnectClient(credentials: credentials)
+        let candidate = suppliedService ?? makeAppStoreConnectService(credentials)
         isLoadingRemote = true
         defer {
             if appStoreConnectionRequestID == requestID { isLoadingRemote = false }
         }
         do {
-            try await candidate.validateCredentials()
+            // No separate `validateCredentials()` round trip: the app list is
+            // the first authenticated request, and a bad key, issuer or
+            // private key fails it with the same App Store Connect error.
             let candidateApps = try await candidate.fetchApps()
             guard !Task.isCancelled, appStoreConnectionRequestID == requestID else { return false }
             guard allowWorkspaceMutation() else { return false }
             if persist {
                 let store = credentialStore
                 try await Task.detached(priority: .userInitiated) { try store.save(credentials) }.value
+                hasSavedAppStoreConnectCredentials = true
             }
 
             guard !Task.isCancelled, appStoreConnectionRequestID == requestID else { return false }
             guard allowWorkspaceMutation() else { return false }
 
             saveCurrentWorkspaceDraft()
+            // Reconnecting the installed account (Test Connection, launch)
+            // keeps its resolved icons until the new lookup lands.
+            let previousLiveAccountID = isUsingMockData ? nil : workspaceDraftAccountID
+            let previousApps = apps
             configureLiveClient(credentials, service: candidate)
+            // Credentials reaching here are in the Keychain: just saved, or
+            // loaded from it by launch and Test Connection.
+            hasSavedAppStoreConnectCredentials = true
             selectedAppId = nil
             selectedVersionId = nil
             resetWorkspaceSelection()
             resetScreenshotWorkspace()
             versionsByApp = [:]
-            apps = candidateApps
+            apps =
+                previousLiveAccountID != nil && previousLiveAccountID == workspaceDraftAccountID
+                ? Self.carryingOverIconURLs(from: previousApps, to: candidateApps)
+                : candidateApps
             connectionStatus = "Connected to App Store Connect"
             clearLastErrorPreservingWorkspaceDraftError()
+            startAppIconLookup(service: candidate)
             if let app = candidateApps.first(where: { $0.id == preferredWorkspaceDraftAppID }) ?? candidateApps.first {
                 await selectLiveApp(app.id)
             }
@@ -948,6 +1130,7 @@ extension AppState {
         guard allowWorkspaceMutation() else { return }
         do {
             try credentialStore.delete()
+            hasSavedAppStoreConnectCredentials = false
             appStoreConnectionRequestID = UUID()
             bootstrapWithMockData()
             clearLastErrorPreservingWorkspaceDraftError()

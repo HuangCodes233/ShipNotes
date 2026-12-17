@@ -125,7 +125,9 @@ struct WorkspaceDraftTests {
         state.updateLocalText(for: "en-US", text: "First edit")
         state.updateLocalText(for: "en-US", text: "Latest edit")
         #expect(store.writeCount == 0)
-        // Clear after capturing, as a selection transition would do.
+        // Keystroke captures are deferred with the write; every selection
+        // transition captures synchronously first, then clears.
+        state.saveCurrentWorkspaceDraft()
         state.selectedVersionId = "version-b"
         state.localeNotes = []
         state.storeCopyLocales = []

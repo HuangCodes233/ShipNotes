@@ -54,6 +54,7 @@
 "Connect App Store Connect before creating a version." = "Connect App Store Connect before creating a version.";
 "Screenshot upload is already in progress." = "Screenshot upload is already in progress.";
 "No uploadable screenshots found." = "No uploadable screenshots found.";
+"All selected screenshot sets already match App Store Connect. Nothing to upload." = "All selected screenshot sets already match App Store Connect. Nothing to upload.";
 "No screenshots imported." = "No screenshots imported.";
 "Every uploadable locale has blocking screenshot issues." = "Every uploadable locale has blocking screenshot issues.";
 "%@ has blocking screenshot issues." = "%@ has blocking screenshot issues.";
@@ -614,6 +615,7 @@
 "Uploading %1$@ · %2$@ (%3$d/%4$d)…" = "Uploading %1$@ · %2$@ (%3$d/%4$d)…";
 "Uploading %1$@ · %2$@ · %3$d screenshot(s) · locale %4$d/%5$d…" = "Uploading %1$@ · %2$@ · %3$d screenshot(s) · locale %4$d/%5$d…";
 "Will replace %1$d screenshot set(s). For each set, delete old screenshots and confirm it is empty before uploading new ones (%2$d remote, %3$d local). If upload fails, the set may be empty or incomplete." = "Will replace %1$d screenshot set(s). For each set, delete old screenshots and confirm it is empty before uploading new ones (%2$d remote, %3$d local). If upload fails, the set may be empty or incomplete.";
+"%d screenshot set(s) already match App Store Connect and will be skipped." = "%d screenshot set(s) already match App Store Connect and will be skipped.";
 
 "Only %d of %d keywords were confirmed created. Refresh the keyword list before retrying." = "Only %d of %d keywords were confirmed created. Refresh the keyword list before retrying.";
 
@@ -642,6 +644,8 @@
 "Connected to App Store Connect" = "Connected to App Store Connect";
 "Connection test passed" = "Connection test passed";
 "Using mock sample data" = "Using mock sample data";
+"Connecting to App Store Connect…" = "Connecting to App Store Connect…";
+"Loading your apps. This usually takes a few seconds." = "Loading your apps. This usually takes a few seconds.";
 "Connected to Apple Ads" = "Connected to Apple Ads";
 "Using sample Apple Ads data" = "Using sample Apple Ads data";
 "Over character limit" = "Over character limit";

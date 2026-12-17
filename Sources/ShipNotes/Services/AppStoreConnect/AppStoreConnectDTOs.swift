@@ -270,8 +270,28 @@ struct ASCAppScreenshotResource: Decodable, Sendable {
         let fileSize: Int?
         let imageAsset: ASCImageAsset?
         let assetDeliveryState: ASCAssetDeliveryState?
+        /// Decoded leniently (see `init(from:)`): only a string counts; any
+        /// other shape is nil, which the identical-set check treats as
+        /// "replace".
         let sourceFileChecksum: String?
         let uploadOperations: [ASCUploadOperation]?
+
+        private enum CodingKeys: String, CodingKey {
+            case fileName, fileSize, imageAsset, assetDeliveryState, sourceFileChecksum, uploadOperations
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            fileName = try container.decodeIfPresent(String.self, forKey: .fileName)
+            fileSize = try container.decodeIfPresent(Int.self, forKey: .fileSize)
+            imageAsset = try container.decodeIfPresent(ASCImageAsset.self, forKey: .imageAsset)
+            assetDeliveryState = try container.decodeIfPresent(ASCAssetDeliveryState.self, forKey: .assetDeliveryState)
+            // Requested by the preview fetch only to skip unchanged sets; an
+            // unexpected shape must never fail the whole screenshot-sets
+            // response.
+            sourceFileChecksum = try? container.decodeIfPresent(String.self, forKey: .sourceFileChecksum)
+            uploadOperations = try container.decodeIfPresent([ASCUploadOperation].self, forKey: .uploadOperations)
+        }
     }
 }
 

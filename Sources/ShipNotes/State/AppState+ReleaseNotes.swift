@@ -463,8 +463,9 @@ extension AppState {
     func revertToRemote(_ locale: String) {
         guard allowWorkspaceMutation() else { return }
         guard let index = localeNotes.firstIndex(where: { $0.locale == locale }) else { return }
-        localeNotes[index].localText = localeNotes[index].remoteText ?? ""
-        recalculate(at: index)
+        var note = localeNotes[index]
+        note.localText = note.remoteText ?? ""
+        localeNotes[index] = recalculated(note)
         scheduleWorkspaceDraftSave()
     }
 
@@ -488,8 +489,12 @@ extension AppState {
     func updateLocalText(for locale: String, text: String) {
         guard allowWorkspaceMutation() else { return }
         guard let index = localeNotes.firstIndex(where: { $0.locale == locale }) else { return }
-        localeNotes[index].localText = text
-        recalculate(at: index)
+        // Edit and recalculate a local copy, then store it once: each write
+        // to `localeNotes` copies the array for its `didSet` and notifies
+        // every observer.
+        var note = localeNotes[index]
+        note.localText = text
+        localeNotes[index] = recalculated(note)
         scheduleWorkspaceDraftSave()
     }
 
@@ -686,30 +691,33 @@ extension AppState {
     }
 
     func makeNote(locale: String, localText: String, remoteNote: RemoteLocaleNote?, path: URL?) -> LocaleNote {
-        let issues = validator.validate(text: localText)
-        let summary: DiffSummary? = remoteNote.map { diff.summary(old: $0.text, new: localText) }
-        let status = computeStatus(localText: localText, remoteText: remoteNote?.text, summary: summary, issues: issues)
-        return LocaleNote(
-            locale: locale,
-            localPath: path,
-            remoteLocalizationId: remoteNote?.localizationId,
-            localText: localText,
-            remoteText: remoteNote?.text,
-            status: status,
-            diffSummary: summary,
-            validationIssues: issues
-        )
+        recalculated(
+            LocaleNote(
+                locale: locale,
+                localPath: path,
+                remoteLocalizationId: remoteNote?.localizationId,
+                localText: localText,
+                remoteText: remoteNote?.text,
+                status: .missing
+            ))
+    }
+
+    /// Pure: `note` with validation, diff summary and status recomputed for
+    /// its current text. Callers store the result with a single write.
+    func recalculated(_ note: LocaleNote) -> LocaleNote {
+        var note = note
+        let issues = validator.validate(text: note.localText, length: note.length)
+        let summary: DiffSummary? = note.remoteText.map { diff.summary(old: $0, new: note.localText) }
+        note.status = computeStatus(
+            localText: note.localText, length: note.length, remoteText: note.remoteText, summary: summary,
+            issues: issues)
+        note.validationIssues = issues
+        note.diffSummary = summary
+        return note
     }
 
     func recalculate(at index: Int) {
-        let note = localeNotes[index]
-        let issues = validator.validate(text: note.localText)
-        let summary: DiffSummary? = note.remoteText.map { diff.summary(old: $0, new: note.localText) }
-        let status = computeStatus(
-            localText: note.localText, remoteText: note.remoteText, summary: summary, issues: issues)
-        localeNotes[index].validationIssues = issues
-        localeNotes[index].diffSummary = summary
-        localeNotes[index].status = status
+        localeNotes[index] = recalculated(localeNotes[index])
     }
 
     /// Merge a fetched remote localization's identity/text back into the
@@ -717,9 +725,10 @@ extension AppState {
     /// by the release-notes, store-copy, and ensure-localization sync paths.
     func applyRemoteIdentity(_ remote: RemoteLocaleNote) {
         guard let index = localeNotes.firstIndex(where: { $0.locale == remote.locale }) else { return }
-        localeNotes[index].remoteLocalizationId = remote.localizationId
-        localeNotes[index].remoteText = remote.text
-        recalculate(at: index)
+        var note = localeNotes[index]
+        note.remoteLocalizationId = remote.localizationId
+        note.remoteText = remote.text
+        localeNotes[index] = recalculated(note)
     }
 
     private struct LiveLocalePatch: Sendable {
@@ -813,18 +822,20 @@ extension AppState {
                     let locale = plan.locale
                     remoteNotesByLocale[locale] = remote
                     if let updatedIndex = localeNotes.firstIndex(where: { $0.locale == locale }) {
-                        localeNotes[updatedIndex].remoteLocalizationId = remote.localizationId
+                        var note = localeNotes[updatedIndex]
+                        note.remoteLocalizationId = remote.localizationId
                         // Only normalize the text we sent if it is still the
                         // current draft. A user can keep editing while PATCH
                         // is in flight; its response must not undo those edits.
-                        if localeNotes[updatedIndex].localText == plan.localTextAtStart {
-                            localeNotes[updatedIndex].localText = plan.outgoing
+                        if note.localText == plan.localTextAtStart {
+                            note.localText = plan.outgoing
                         }
-                        localeNotes[updatedIndex].remoteText = remote.text
-                        recalculate(at: updatedIndex)
-                        if localeNotes[updatedIndex].localText == remote.text {
-                            localeNotes[updatedIndex].status = .synced
+                        note.remoteText = remote.text
+                        note = recalculated(note)
+                        if note.localText == remote.text {
+                            note.status = .synced
                         }
+                        localeNotes[updatedIndex] = note
                     }
                     scheduleWorkspaceDraftSave()
                     results[locale] = .succeeded
@@ -886,14 +897,15 @@ extension AppState {
         return validator.stripMarkdownToPlainText(text)
     }
 
+    /// `length` must be `localText.count` (normally the note's cached length).
     func computeStatus(
-        localText: String, remoteText: String?, summary: DiffSummary?, issues: [ValidationIssue]
+        localText: String, length: Int, remoteText: String?, summary: DiffSummary?, issues: [ValidationIssue]
     ) -> LocaleStatus {
         if localText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return .missing
         }
         // Check length directly — validation message text is localized so substring matching is unreliable.
-        if localText.count > ValidationEngine.whatsNewCharacterLimit {
+        if length > ValidationEngine.whatsNewCharacterLimit {
             return .overLimit
         }
         if let summary, !summary.hasChanges {

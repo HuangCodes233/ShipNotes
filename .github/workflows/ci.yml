@@ -54,6 +54,13 @@ jobs:
       - name: Run tests
         run: swift test
 
+      # The app ships from `swift build -c release`; two crashes in this
+      # codebase only appeared under -O, so compile the optimized product
+      # too. No .build cache: a fresh checkout resets mtimes and SwiftPM
+      # rebuilds the module anyway, and there are no dependencies to cache.
+      - name: Build release configuration
+        run: swift build -c release --product ShipNotes
+
   secrets:
     name: Secret scan (Gitleaks)
     runs-on: ubuntu-24.04

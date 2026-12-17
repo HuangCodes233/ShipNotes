@@ -296,21 +296,76 @@ struct WorkflowSafetyTests {
 struct ScreenshotAIMatchingTests {
     private let root = URL(fileURLWithPath: NSTemporaryDirectory())
 
+    /// Up to two batches run at once, so everything recorded is locked and
+    /// behaviour is keyed on each batch's first asset id, never on arrival order.
     private final class BatchVisionService: ScreenshotVisionAIService, @unchecked Sendable {
+        enum Hold {
+            /// Do not answer until the batch starting with this id was sent.
+            case untilSent(String)
+            /// Do not answer until the batch starting with this id finished.
+            case untilFinished(String)
+        }
+
         var isConfigured: Bool { true }
-        var calls: [[String]] = []
-        var failOnCall: Int?
+        // Configure before the run; only read while batches are in flight.
+        var failingBatch: String?
+        var localeByBatch: [String: String] = [:]
+        var holds: [String: Hold] = [:]
+        var onSend: (@Sendable (String) async -> Void)?
+
+        private let lock = NSLock()
+        private var recordedCalls: [[String]] = []
+        private var recordedFinished: [String] = []
+        private var inFlight = 0
+        private var recordedMaxInFlight = 0
+
+        private func locked<T>(_ body: () -> T) -> T {
+            lock.lock()
+            defer { lock.unlock() }
+            return body()
+        }
+
+        var calls: [[String]] { locked { recordedCalls } }
+        var sentBatches: Set<String> { Set(calls.compactMap(\.first)) }
+        var finishedBatches: [String] { locked { recordedFinished } }
+        var maxInFlight: Int { locked { recordedMaxInFlight } }
 
         func classifyScreenshotLocales(
             assets: [ScreenshotAsset],
             knownLocales: [String],
             appName: String?
         ) async throws -> [ScreenshotLocaleAssignment] {
-            calls.append(assets.map(\.id))
-            if calls.count == failOnCall {
+            let batch = assets.first?.id ?? ""
+            locked {
+                recordedCalls.append(assets.map(\.id))
+                inFlight += 1
+                recordedMaxInFlight = max(recordedMaxInFlight, inFlight)
+            }
+            await onSend?(batch)
+            switch holds[batch] {
+            case .untilSent(let other): await wait { self.recordedCalls.contains { $0.first == other } }
+            case .untilFinished(let other): await wait { self.recordedFinished.contains(other) }
+            case nil: break
+            }
+            locked {
+                inFlight -= 1
+                recordedFinished.append(batch)
+            }
+            if batch == failingBatch {
                 throw AIServiceError.invalidResponse("batch failed")
             }
-            return assets.map { ScreenshotLocaleAssignment(assetID: $0.id, locale: "ja", confidence: 0.9, reason: nil) }
+            let locale = localeByBatch[batch] ?? "ja"
+            return assets.map {
+                ScreenshotLocaleAssignment(assetID: $0.id, locale: locale, confidence: 0.9, reason: nil)
+            }
+        }
+
+        /// Bounded, so a serial caller fails the assertions instead of hanging.
+        private func wait(for condition: @escaping () -> Bool) async {
+            for _ in 0..<600 {
+                if locked(condition) { return }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
         }
     }
 
@@ -362,25 +417,105 @@ struct ScreenshotAIMatchingTests {
         #expect(state.screenshotAssetsForAIClassification.map(\.id) == [english.id])
     }
 
-    @Test func laterBatchFailureKeepsEarlierMatchesAndReportsTheError() async {
-        let vision = BatchVisionService()
-        vision.failOnCall = 2
-        let state = makeState(vision: vision, locales: ["ja"])
-        let unassigned = (1...13).map { asset("upload/\($0).png", locale: nil) }
+    private func scanUnassigned(_ count: Int, into state: AppState) -> [String] {
         state.screenshotScan = ScreenshotScan(
             inputRoot: root, root: root, sourceKind: .directFolder,
-            assets: unassigned, skippedCount: 0
+            assets: (1...count).map { asset("upload/\($0).png", locale: nil) }, skippedCount: 0
         )
+        return state.screenshotAssetsForAIClassification.map(\.id)
+    }
+
+    @Test func laterBatchFailureKeepsEarlierMatchesAndReportsTheError() async {
+        let vision = BatchVisionService()
+        let state = makeState(vision: vision, locales: ["ja"])
+        let candidates = scanUnassigned(13, into: state)
+        vision.failingBatch = candidates[12]
+        // Both batches are sent before the second one fails.
+        vision.holds[candidates[12]] = .untilSent(candidates[0])
 
         await state.classifyScreenshotsWithAI()
 
-        #expect(vision.calls.map(\.count) == [12, 1])
+        #expect(vision.calls.map(\.count).sorted() == [1, 12])
+        #expect(Set(vision.calls.flatMap { $0 }) == Set(candidates))
         #expect(state.screenshotAILocaleOverrides.count == 10)  // at most 10 per slot
+        #expect(state.aiCallCount == 1)
         #expect(state.lastError?.message.contains("batch failed") == true)
         #expect(
             state.screenshotUploadSummary
                 == expectedLocalized(
                     "AI matched %d screenshot(s). Review the locale coverage before previewing upload.", 10
                 ))
+    }
+
+    @Test func failureStopsUnsentBatchesButKeepsTheOneInFlight() async {
+        let vision = BatchVisionService()
+        let state = makeState(vision: vision, locales: ["ja"])
+        let candidates = scanUnassigned(25, into: state)
+        let batches = [candidates[0], candidates[12], candidates[24]]
+        vision.failingBatch = batches[0]
+        // The first batch fails while the second is in flight.
+        vision.holds[batches[0]] = .untilSent(batches[1])
+
+        await state.classifyScreenshotsWithAI()
+
+        #expect(vision.sentBatches == [batches[0], batches[1]])
+        let secondBatch = Set(candidates[12..<24])
+        #expect(state.screenshotAILocaleOverrides.count == 10)
+        #expect(state.screenshotAILocaleOverrides.keys.allSatisfy { secondBatch.contains($0) })
+        #expect(state.aiCallCount == 1)
+        #expect(state.lastError?.message.contains("batch failed") == true)
+    }
+
+    @Test func twoBatchesRunAtOnceAndApplyRegardlessOfCompletionOrder() async {
+        let vision = BatchVisionService()
+        let state = makeState(vision: vision, locales: ["ja", "ko"])
+        let candidates = scanUnassigned(13, into: state)
+        vision.localeByBatch = [candidates[0]: "ja", candidates[12]: "ko"]
+        // The two batches may reach the service in either order. Each waits
+        // for the other, so they must overlap whichever arrives first: the
+        // second does not answer until the first was sent, and the first only
+        // answers after the second finished.
+        vision.holds[candidates[12]] = .untilSent(candidates[0])
+        vision.holds[candidates[0]] = .untilFinished(candidates[12])
+
+        await state.classifyScreenshotsWithAI()
+
+        #expect(vision.maxInFlight == 2)
+        #expect(vision.finishedBatches == [candidates[12], candidates[0]])
+        #expect(Set(vision.calls.flatMap { $0 }) == Set(candidates))
+        let overrides = state.screenshotAILocaleOverrides
+        #expect(overrides[candidates[12]] == "ko")
+        #expect(overrides.filter { $0.value == "ja" }.count == 10)
+        #expect(overrides.keys.filter { $0 != candidates[12] }.allSatisfy { candidates[0..<12].contains($0) })
+        #expect(state.aiCallCount == 2)
+        #expect(state.lastError == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func appSwitchOrRescanMidRunDiscardsResultsAndStopsUnsentBatches(switchApp: Bool) async {
+        let vision = BatchVisionService()
+        let state = makeState(vision: vision, locales: ["ja"])
+        let candidates = scanUnassigned(25, into: state)
+        let batches = [candidates[0], candidates[12], candidates[24]]
+        vision.onSend = { batch in
+            guard batch == batches[0] else { return }
+            await MainActor.run {
+                if switchApp {
+                    state.selectedAppId = "another-app"
+                } else {
+                    state.screenshotScanRequestID = UUID()
+                }
+            }
+        }
+
+        await state.classifyScreenshotsWithAI()
+
+        // The third batch could only start after the first returned, which
+        // was after the switch.
+        #expect(!vision.sentBatches.contains(batches[2]))
+        #expect(vision.sentBatches.contains(batches[0]))
+        #expect(state.screenshotAILocaleOverrides.isEmpty)
+        #expect(state.screenshotUploadSummary == nil)
+        #expect(state.lastError == nil)
     }
 }

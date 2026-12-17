@@ -29,40 +29,101 @@ private struct ScreenshotVisionAssignmentsResponse: Decodable {
     let assignments: [Assignment]
 }
 
+/// What one classification batch produced, and how a run's outcomes merge.
+enum ScreenshotVisionBatchOutcome: Sendable {
+    case classified([ScreenshotLocaleAssignment])
+    case failed(any Error)
+    /// Not sent because another batch had already failed, or the run was
+    /// cancelled.
+    case skipped
+
+    /// Concatenates the assignments in batch order, or throws.
+    ///
+    /// - Any failure: the first failed batch in input order is thrown, even
+    ///   when an earlier batch was skipped. Batches start in order but run
+    ///   concurrently, so a later batch can fail before an earlier one has
+    ///   begun its work and the earlier one then skips; that skip is a
+    ///   consequence of the failure, not a cancellation.
+    /// - No failure but a skip, or fewer outcomes than batches (a cancelled
+    ///   `mapConcurrently` returns only a prefix): `CancellationError`, never
+    ///   the partial result as if it were complete.
+    static func merge(
+        _ outcomes: [ScreenshotVisionBatchOutcome], batchCount: Int
+    ) throws -> [ScreenshotLocaleAssignment] {
+        for outcome in outcomes {
+            if case .failed(let error) = outcome { throw error }
+        }
+        guard outcomes.count == batchCount else { throw CancellationError() }
+        var assignments: [ScreenshotLocaleAssignment] = []
+        for outcome in outcomes {
+            guard case .classified(let batch) = outcome else { throw CancellationError() }
+            assignments += batch
+        }
+        return assignments
+    }
+}
+
 private enum ScreenshotVisionPayloadBuilder {
     /// Images per request. Larger requests get slow and expensive; every
     /// candidate is still sent, in consecutive batches.
     static let batchSize = 12
 
-    /// Classifies every asset, one batch at a time, and maps the anonymous
-    /// prompt IDs in the answers back to asset IDs. Previously only the first
-    /// 12 candidates were ever sent, so re-running AI matching paid for the
-    /// same 12 again and never reached the rest.
+    /// Batches sent at once. Two overlaps one request's network and model
+    /// time with the next batch's thumbnail encoding and upload without
+    /// bursting a provider's rate limit.
+    static let maxConcurrentBatches = 2
+
+    /// Classifies every asset in batches of `batchSize`, at most
+    /// `maxConcurrentBatches` in flight, and maps the anonymous prompt IDs in
+    /// the answers back to asset IDs. Results keep input (batch) order.
+    ///
+    /// Errors: once any batch has failed, batches whose work has not begun
+    /// are skipped instead of sent, so a failure costs at most the one batch
+    /// already in flight beside it (serially, later batches were never
+    /// sent). See `ScreenshotVisionBatchOutcome.merge` for which error is
+    /// thrown and how cancellation is reported.
     static func classifyInBatches(
         _ assets: [ScreenshotAsset],
-        classify: ([ScreenshotVisionAssetPayload]) async throws -> [ScreenshotLocaleAssignment]
+        classify: @escaping @Sendable ([ScreenshotVisionAssetPayload]) async throws -> [ScreenshotLocaleAssignment]
     ) async throws -> [ScreenshotLocaleAssignment] {
-        var assignments: [ScreenshotLocaleAssignment] = []
-        var batchStart = 0
-        while batchStart < assets.count {
-            try Task.checkCancellation()
-            let batch = assets[batchStart..<min(batchStart + batchSize, assets.count)]
-            let payloads = try payloads(from: batch, firstIndex: batchStart)
-            let assetIDsByPromptID = Dictionary(uniqueKeysWithValues: payloads.map { ($0.promptID, $0.asset.id) })
-            for answer in try await classify(payloads) {
+        let batchStarts = Array(stride(from: 0, to: assets.count, by: batchSize))
+        let failed = BatchFailureFlag()
+        // Payload encoding runs inside each operation, i.e. in unstructured
+        // tasks off the main actor, never on the caller's actor.
+        let outcomes = await mapConcurrently(batchStarts, maxConcurrent: maxConcurrentBatches) {
+            batchStart -> ScreenshotVisionBatchOutcome in
+            if failed.isSet || Task.isCancelled { return .skipped }
+            do {
+                let batch = assets[batchStart..<min(batchStart + batchSize, assets.count)]
+                let payloads = try payloads(from: batch, firstIndex: batchStart)
+                let assetIDsByPromptID = Dictionary(
+                    uniqueKeysWithValues: payloads.map { ($0.promptID, $0.asset.id) })
                 // Ignore IDs the model invented or echoed from another batch.
-                guard let assetID = assetIDsByPromptID[answer.assetID] else { continue }
-                assignments.append(
-                    ScreenshotLocaleAssignment(
-                        assetID: assetID,
-                        locale: answer.locale,
-                        confidence: answer.confidence,
-                        reason: answer.reason
-                    ))
+                let assignments = try await classify(payloads).compactMap { answer in
+                    assetIDsByPromptID[answer.assetID].map {
+                        ScreenshotLocaleAssignment(
+                            assetID: $0,
+                            locale: answer.locale,
+                            confidence: answer.confidence,
+                            reason: answer.reason
+                        )
+                    }
+                }
+                return .classified(assignments)
+            } catch {
+                failed.set()
+                return .failed(error)
             }
-            batchStart += batchSize
         }
-        return assignments
+        try Task.checkCancellation()
+        return try ScreenshotVisionBatchOutcome.merge(outcomes, batchCount: batchStarts.count)
+    }
+
+    private final class BatchFailureFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.withLock { value } }
+        func set() { lock.withLock { value = true } }
     }
 
     static func payloads(
@@ -293,11 +354,13 @@ struct AnthropicScreenshotVisionAIService: ScreenshotVisionAIService {
             "model": model,
             "max_tokens": 4096,
             "temperature": 0,
+            // No cache_control: this system prompt is a few hundred tokens,
+            // below every model's minimum cacheable prefix, so a marker would
+            // never take effect.
             "system": [
                 [
                     "type": "text",
                     "text": ScreenshotVisionPrompt.systemPrompt(knownLocales: knownLocales, appName: appName),
-                    "cache_control": ["type": "ephemeral"],
                 ]
             ],
             "messages": [
@@ -319,7 +382,6 @@ struct AnthropicScreenshotVisionAIService: ScreenshotVisionAIService {
                 [
                     "x-api-key": apiKey,
                     "anthropic-version": "2023-06-01",
-                    "anthropic-beta": "prompt-caching-2024-07-31",
                 ]
             })
     }

@@ -5,11 +5,16 @@ struct AppIconView: View {
     var size: CGFloat = 28
     var cornerRadius: CGFloat = 7
 
+    /// Artwork arrives at 512 px (about 1 MB decoded). The largest use is
+    /// 52 pt, which is 104 px on a 2x display, so 128 px stays sharp. One
+    /// fixed size for every row keeps a single cache entry per icon.
+    static let iconPixelSize = 128
+
     var body: some View {
         ZStack {
             fallback
             if let iconURL = app?.iconURL {
-                AsyncImage(url: iconURL) { phase in
+                CachedAsyncImage(url: iconURL, maxPixelSize: Self.iconPixelSize) { phase in
                     if let image = phase.image {
                         image
                             .resizable()

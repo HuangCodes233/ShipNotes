@@ -32,6 +32,12 @@ struct ValidationEngine {
     private static let headingPattern = try! NSRegularExpression(pattern: #"^#{1,6}\s"#)
 
     func validate(text: String) -> [ValidationIssue] {
+        validate(text: text, length: text.count)
+    }
+
+    /// `length` must be `text.count`; callers that already hold the count
+    /// (for example `LocaleNote.length`) pass it to avoid recounting.
+    func validate(text: String, length: Int) -> [ValidationIssue] {
         var issues: [ValidationIssue] = []
 
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -40,13 +46,13 @@ struct ValidationEngine {
             return issues
         }
 
-        if text.count > Self.whatsNewCharacterLimit {
+        if length > Self.whatsNewCharacterLimit {
             issues.append(
                 .init(
                     severity: .error,
                     message: L(
                         "Exceeds App Store limit of %1$d characters (currently %2$d)", Self.whatsNewCharacterLimit,
-                        text.count)
+                        length)
                 ))
         }
 

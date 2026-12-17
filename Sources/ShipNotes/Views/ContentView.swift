@@ -69,8 +69,14 @@ struct ContentView: View {
             .task {
                 // First-launch: show the onboarding sheet exactly once if the
                 // user hasn't already connected an App Store Connect account.
-                if !hasSeenOnboarding && state.isUsingMockData {
-                    try? await Task.sleep(for: .nanoseconds(250_000_000))
+                // Check after the delay: launch bootstrap runs in a sibling
+                // task, and a returning user who is still connecting (or has
+                // saved credentials) is not a first-run user.
+                guard !hasSeenOnboarding else { return }
+                try? await Task.sleep(for: .nanoseconds(250_000_000))
+                if state.isUsingMockData && !state.isRestoringSavedConnection
+                    && !state.hasSavedAppStoreConnectCredentials
+                {
                     showOnboarding = true
                 }
             }

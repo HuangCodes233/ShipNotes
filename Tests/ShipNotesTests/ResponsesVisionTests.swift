@@ -75,7 +75,8 @@ struct ResponsesVisionTests {
             try Self.content(Self.body(request), responses: true).filter { $0["type"] as? String == "input_image" }
                 .count
         }
-        #expect(imageCounts == [12, 1])
+        // Batches run two at a time, so requests may arrive in either order.
+        #expect(imageCounts.sorted() == [1, 12])
     }
 
     @Test func defaultChatCompletionsRemainsCompatible() async throws {

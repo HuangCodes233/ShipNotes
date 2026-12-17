@@ -69,22 +69,105 @@ extension AppStoreConnectClient {
             ]
         )
 
-        for screenshot in oldScreenshots {
-            try Task.checkCancellation()
-            try await deleteResource(path: "appScreenshots/\(screenshot.id)")
-        }
+        try await deleteScreenshots(ids: oldScreenshots.map(\.id))
         if !oldScreenshots.isEmpty {
             try await waitForEmptyScreenshotSet(setId: set.id)
         }
 
-        var uploaded: [ScreenshotProcessingReservation.UploadedFile] = []
-        for (index, fileURL) in files.enumerated() {
-            try Task.checkCancellation()
-            let fileName = fileURL.lastPathComponent
-            let data = try await Self.readFile(fileURL)
+        let uploaded = try await uploadScreenshotFiles(files, setId: set.id, onProgress: onProgress)
 
+        // `uploaded: true` only starts Apple's processing. A file rejected at
+        // this stage (alpha channel, corrupt image, wrong size) would leave a
+        // broken asset behind while we report success, so check the result.
+        return try await finishScreenshotProcessing(
+            .init(
+                localizationId: localizationId, displayType: displayType,
+                setId: set.id, uploaded: uploaded
+            ), polling: .live, removesRejectedUploads: true)
+    }
+
+    /// Old screenshots deleted at once within one set.
+    static let screenshotDeleteConcurrency = 3
+    /// Files reserved, uploaded and committed at once within one set. Each
+    /// in-flight file holds its bytes in memory, so this is also the number of
+    /// screenshots loaded at a time per set.
+    static let screenshotUploadConcurrency = 2
+
+    /// Deletes with bounded concurrency. Any failure (or cancellation) throws
+    /// after the in-flight deletes settle, so the caller never reaches the
+    /// reservation step; no further deletes start once one has failed.
+    private func deleteScreenshots(ids: [String]) async throws {
+        guard !ids.isEmpty else { return }
+        try Task.checkCancellation()
+        let abort = ScreenshotBatchAbort()
+        let outcomes = await mapConcurrently(
+            ids, maxConcurrent: Self.screenshotDeleteConcurrency
+        ) { id -> Result<Void, any Error>? in
+            guard !abort.isSet else { return nil }
+            do {
+                try Task.checkCancellation()
+                try await self.deleteResource(path: "appScreenshots/\(id)")
+                return .success(())
+            } catch {
+                abort.set()
+                return .failure(error)
+            }
+        }
+        // A cancelled map returns only a completed prefix.
+        try Task.checkCancellation()
+        guard outcomes.count == ids.count else { throw CancellationError() }
+        for case .failure(let error)? in outcomes { throw error }
+    }
+
+    /// Uploads one set's files with bounded concurrency and returns them in
+    /// input order (the order PATCH in `finishScreenshotProcessing` relies on
+    /// it), whatever order they completed in.
+    ///
+    /// All-or-nothing: if any file fails, or the run is cancelled before every
+    /// file is committed, no new file starts, in-flight siblings settle, and
+    /// every file this call committed is discarded before throwing. A partial
+    /// set would otherwise be committed-but-untracked (no reservation reaches
+    /// the pending-processing queue) and, with out-of-order completion, could
+    /// have gaps in its display order. The failed file discards its own
+    /// reservation, as before.
+    private func uploadScreenshotFiles(
+        _ files: [URL], setId: String,
+        onProgress: (@Sendable (Int, Int, String) -> Void)?
+    ) async throws -> [ScreenshotProcessingReservation.UploadedFile] {
+        let batch = ScreenshotUploadBatch(total: files.count, onProgress: onProgress)
+        let finished: [Void] = await mapConcurrently(
+            Array(files.enumerated()), maxConcurrent: Self.screenshotUploadConcurrency
+        ) { index, fileURL in
+            await self.uploadScreenshotFile(fileURL, index: index, setId: setId, batch: batch)
+        }
+        let committed = batch.committedInInputOrder
+        // Every file committed: continue even if cancellation arrived late, so
+        // the uploads reach processing (which preserves their IDs on a
+        // cancelled status read) instead of being thrown away.
+        if finished.count == files.count, committed.count == files.count {
+            return committed
+        }
+        for file in committed {
+            await discardScreenshot(id: file.id)
+        }
+        if Task.isCancelled || finished.count < files.count {
+            throw CancellationError()
+        }
+        throw batch.firstFailure ?? CancellationError()
+    }
+
+    private func uploadScreenshotFile(
+        _ fileURL: URL, index: Int, setId: String, batch: ScreenshotUploadBatch
+    ) async {
+        guard !batch.isAborted else { return }
+        let fileName = fileURL.lastPathComponent
+        do {
+            try Task.checkCancellation()
+            // Loaded just before its upload: at most `screenshotUploadConcurrency`
+            // screenshots are in memory for this set.
+            let data = try await Self.readFile(fileURL)
             let created = try await createScreenshotUploadResource(
-                setId: set.id,
+                setId: setId,
                 fileName: fileName,
                 fileSize: data.count
             )
@@ -96,18 +179,10 @@ extension AppStoreConnectClient {
                 await discardScreenshot(id: created.id)
                 throw error
             }
-            uploaded.append(.init(id: created.id, fileName: fileName))
-            onProgress?(index, files.count, fileName)
+            batch.recordCommitted(.init(id: created.id, fileName: fileName), at: index)
+        } catch {
+            batch.recordFailure(error, at: index)
         }
-
-        // `uploaded: true` only starts Apple's processing. A file rejected at
-        // this stage (alpha channel, corrupt image, wrong size) would leave a
-        // broken asset behind while we report success, so check the result.
-        return try await finishScreenshotProcessing(
-            .init(
-                localizationId: localizationId, displayType: displayType,
-                setId: set.id, uploaded: uploaded
-            ), polling: .live, removesRejectedUploads: true)
     }
 
     /// A successful DELETE may precede the collection reflecting that change.
@@ -315,7 +390,7 @@ extension AppStoreConnectClient {
                     URLQueryItem(name: "include", value: "appScreenshots"),
                     URLQueryItem(name: "limit[appScreenshots]", value: "50"),
                     URLQueryItem(name: "fields[appScreenshotSets]", value: "screenshotDisplayType,appScreenshots"),
-                    URLQueryItem(name: "fields[appScreenshots]", value: "fileName,fileSize,imageAsset"),
+                    URLQueryItem(name: "fields[appScreenshots]", value: Self.remoteScreenshotFields),
                 ]
             )
             response = try await send(
@@ -366,7 +441,7 @@ extension AppStoreConnectClient {
             path: "appScreenshotSets/\(setId)/appScreenshots",
             queryItems: [
                 URLQueryItem(name: "limit", value: "200"),
-                URLQueryItem(name: "fields[appScreenshots]", value: "fileName,fileSize,imageAsset"),
+                URLQueryItem(name: "fields[appScreenshots]", value: Self.remoteScreenshotFields),
             ]
         )
     }
@@ -393,9 +468,15 @@ extension AppStoreConnectClient {
             fileSize: resource.attributes?.fileSize,
             imageURL: displayURL(from: resource.attributes?.imageAsset),
             width: resource.attributes?.imageAsset?.width,
-            height: resource.attributes?.imageAsset?.height
+            height: resource.attributes?.imageAsset?.height,
+            sourceFileChecksum: resource.attributes?.sourceFileChecksum,
+            isDeliveryComplete: resource.attributes?.assetDeliveryState?.state == "COMPLETE"
         )
     }
+
+    /// Fields read for preview sets. The checksum and delivery state let the
+    /// preview skip a set that already holds exactly the local files.
+    static let remoteScreenshotFields = "fileName,fileSize,imageAsset,sourceFileChecksum,assetDeliveryState"
 
     /// Width requested for preview thumbnails. The tiles are 104 pt wide, so
     /// this stays sharp at 2x while downloading a small JPEG instead of the
@@ -511,5 +592,71 @@ extension AppStoreConnectClient {
 
     static func md5Hex(_ data: Data) -> String {
         Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Same digest as `md5Hex(_:)`, streamed in chunks so comparing a set
+    /// never holds a whole multi-MB screenshot in memory. Blocking I/O: call
+    /// off the main actor. Stops with `CancellationError` between chunks.
+    static func md5Hex(contentsOf fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = Insecure.MD5()
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Set once by the first failed request; later items skip their work.
+private final class ScreenshotBatchAbort: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var isSet: Bool { lock.withLock { flag } }
+    func set() { lock.withLock { flag = true } }
+}
+
+/// Collects per-file outcomes of one set's upload. Outcomes are recorded here
+/// rather than only returned, because a cancelled `mapConcurrently` drops the
+/// results of tasks that were still in flight, and a file committed by such a
+/// task must still be discarded.
+private final class ScreenshotUploadBatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private let total: Int
+    private let onProgress: (@Sendable (Int, Int, String) -> Void)?
+    private var committed: [Int: ScreenshotProcessingReservation.UploadedFile] = [:]
+    private var failure: (index: Int, error: any Error)?
+    private var completed = 0
+
+    init(total: Int, onProgress: (@Sendable (Int, Int, String) -> Void)?) {
+        self.total = total
+        self.onProgress = onProgress
+    }
+
+    var isAborted: Bool { lock.withLock { failure != nil } }
+    var firstFailure: (any Error)? { lock.withLock { failure?.error } }
+    var committedInInputOrder: [ScreenshotProcessingReservation.UploadedFile] {
+        lock.withLock { committed.sorted { $0.key < $1.key }.map(\.value) }
+    }
+
+    /// Progress reports a completed count (0-based), not the file's position,
+    /// so it never goes backwards. Called under the lock to keep calls ordered.
+    func recordCommitted(_ file: ScreenshotProcessingReservation.UploadedFile, at index: Int) {
+        lock.withLock {
+            committed[index] = file
+            onProgress?(completed, total, file.fileName)
+            completed += 1
+        }
+    }
+
+    /// Keeps the failure of the earliest file, so the reported error does not
+    /// depend on completion order.
+    func recordFailure(_ error: any Error, at index: Int) {
+        lock.withLock {
+            if let existing = failure, existing.index < index { return }
+            failure = (index, error)
+        }
     }
 }
