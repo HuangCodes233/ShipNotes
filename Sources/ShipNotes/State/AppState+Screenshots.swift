@@ -41,12 +41,18 @@ extension AppState {
                     work.cancel()
                 }
                 guard screenshotScanRequestID == requestID else { return }
+                // Fold a deferred keystroke capture into the draft while the
+                // previous scan and its adjustments are still on screen, as
+                // capturing at keystroke time did. The restore below reads it.
+                flushPendingWorkspaceDraftCapture()
 
                 let previousLocale = selectedScreenshotLocale
                 let previousScan = screenshotFolder == url ? screenshotScan : nil
                 preserveScreenshotAdjustments(from: previousScan, to: scan)
                 screenshotFolder = url
                 screenshotScan = scan
+                workspaceDraftReusableScreenshotScan = ReusableScreenshotScan(
+                    requestID: requestID, folder: url, scan: scan)
                 selectedScreenshotAssetId = nil
                 screenshotFocusTargetID = nil
                 screenshotUploadSummary = nil
@@ -117,39 +123,50 @@ extension AppState {
 
         // Results apply to the scan they were computed for: switching apps or
         // rescanning mid-run discards them.
-        let scanRequestID = screenshotScanRequestID
-        let requestedAppId = selectedAppId
         let knownLocales = screenshotKnownLocalesForAI()
         let appName = selectedApp?.name
         let batchSize = 12
         let batches = stride(from: 0, to: assets.count, by: batchSize).map {
             Array(assets[$0..<min($0 + batchSize, assets.count)])
         }
+        let run = ScreenshotAIBatchRun(
+            scanRequestID: screenshotScanRequestID,
+            appId: selectedAppId,
+            batchCount: batches.count
+        )
+        let service = visionAIService
 
-        var assignments: [ScreenshotLocaleAssignment] = []
-        var failure: Error?
-        for (index, batch) in batches.enumerated() {
-            if batches.count > 1 {
-                aiActivity = AIActivity(
-                    startedAt: Date(),
-                    message: L("AI is matching screenshots (%1$d / %2$d)…", index + 1, batches.count)
-                )
-            }
+        // Two paid calls in flight at once. A batch is sent only while the run
+        // is still current and no batch has failed; a batch already in flight
+        // beside a failing one finishes and its (paid-for) result is kept.
+        let outcomes = await mapConcurrently(batches, maxConcurrent: 2) { batch -> ScreenshotAIBatchOutcome in
+            guard await self.beginScreenshotAIBatch(run) else { return .notSent }
             do {
-                assignments += try await visionAIService.classifyScreenshotLocales(
+                let result = try await service.classifyScreenshotLocales(
                     assets: batch,
                     knownLocales: knownLocales,
                     appName: appName
                 )
-                bumpAICallCount()
+                await self.bumpAICallCount()
+                return .matched(result)
             } catch {
-                // Keep what earlier (already paid-for) batches returned.
-                failure = error
-                break
+                await run.recordFailure()
+                return .failed(error)
             }
-            guard screenshotScanRequestID == scanRequestID, selectedAppId == requestedAppId else { return }
         }
-        guard screenshotScanRequestID == scanRequestID, selectedAppId == requestedAppId else { return }
+        // A cancelled map returns only a completed prefix; batches missing from
+        // it, like skipped ones, simply contribute nothing.
+        guard isCurrentScreenshotAIBatchRun(run) else { return }
+
+        var assignments: [ScreenshotLocaleAssignment] = []
+        var failure: Error?
+        for outcome in outcomes {
+            switch outcome {
+            case .matched(let result): assignments += result
+            case .failed(let error): if failure == nil { failure = error }
+            case .notSent: break
+            }
+        }
 
         let applied = applyScreenshotLocaleAssignments(
             assignments,
@@ -569,4 +586,48 @@ extension AppState {
         scheduleWorkspaceDraftSave()
     }
 
+    /// Main-actor gate for one AI matching batch: sends it only while the scan
+    /// and app it was planned for are still current and no batch has failed.
+    /// Progress counts batches started, which only ever grows.
+    fileprivate func beginScreenshotAIBatch(_ run: ScreenshotAIBatchRun) -> Bool {
+        guard !run.hasFailed, isCurrentScreenshotAIBatchRun(run) else { return false }
+        run.startedCount += 1
+        if run.batchCount > 1 {
+            aiActivity = AIActivity(
+                startedAt: Date(),
+                message: L("AI is matching screenshots (%1$d / %2$d)…", run.startedCount, run.batchCount)
+            )
+        }
+        return true
+    }
+
+    fileprivate func isCurrentScreenshotAIBatchRun(_ run: ScreenshotAIBatchRun) -> Bool {
+        screenshotScanRequestID == run.scanRequestID && selectedAppId == run.appId
+    }
+}
+
+private enum ScreenshotAIBatchOutcome: Sendable {
+    case matched([ScreenshotLocaleAssignment])
+    case failed(any Error)
+    case notSent
+}
+
+/// Shared bookkeeping for one AI matching run, touched only on the main actor.
+@MainActor
+private final class ScreenshotAIBatchRun {
+    let scanRequestID: UUID?
+    let appId: String?
+    let batchCount: Int
+    var startedCount = 0
+    private(set) var hasFailed = false
+
+    init(scanRequestID: UUID?, appId: String?, batchCount: Int) {
+        self.scanRequestID = scanRequestID
+        self.appId = appId
+        self.batchCount = batchCount
+    }
+
+    func recordFailure() {
+        hasFailed = true
+    }
 }

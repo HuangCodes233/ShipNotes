@@ -25,13 +25,25 @@ struct ScreenshotReplacementPreviewSheet: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    if plan.upToDateSlotCount > 0 {
+                        Text(
+                            L(
+                                "%d screenshot set(s) already match App Store Connect and will be skipped.",
+                                plan.upToDateSlotCount
+                            )
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer()
             }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(plan.locales) { localePlan in
+                    // Locales whose sets are all up to date have nothing to show.
+                    ForEach(plan.locales.filter { !$0.replacingSlots.isEmpty }) { localePlan in
                         ScreenshotReplacementLocaleSection(localePlan: localePlan)
                     }
                 }
@@ -195,7 +207,7 @@ struct RemoteScreenshotTile: View {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(Color.primary.opacity(0.05))
                 if let imageURL = screenshot.imageURL {
-                    AsyncImage(url: imageURL) { phase in
+                    CachedAsyncImage(url: imageURL) { phase in
                         switch phase {
                         case .success(let image):
                             image

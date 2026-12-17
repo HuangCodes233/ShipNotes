@@ -54,6 +54,7 @@
 "Connect App Store Connect before creating a version." = "バージョンを作成する前に App Store Connect に接続してください。";
 "Screenshot upload is already in progress." = "スクリーンショットのアップロードが進行中です。";
 "No uploadable screenshots found." = "アップロードできるスクリーンショットがありません。";
+"All selected screenshot sets already match App Store Connect. Nothing to upload." = "選択したスクリーンショットセットはすべて App Store Connect と一致しています。アップロードは不要です。";
 "No screenshots imported." = "スクリーンショットはまだ読み込まれていません。";
 "Every uploadable locale has blocking screenshot issues." = "アップロード可能なすべてのロケールにブロック問題があります。";
 "%@ has blocking screenshot issues." = "%@ にはブロック問題があります。";
@@ -614,6 +615,7 @@
 "Uploading %1$@ · %2$@ (%3$d/%4$d)…" = "%1$@ · %2$@ をアップロード中（%3$d/%4$d）…";
 "Uploading %1$@ · %2$@ · %3$d screenshot(s) · locale %4$d/%5$d…" = "%1$@ · %2$@ · %3$d枚をアップロード中 · 言語 %4$d/%5$d…";
 "Will replace %1$d screenshot set(s). For each set, delete old screenshots and confirm it is empty before uploading new ones (%2$d remote, %3$d local). If upload fails, the set may be empty or incomplete." = "%1$d セットを置き換えます。セットごとに古い画像を削除し、空であることを確認してから新しい画像をアップロードします（リモート %2$d 枚、ローカル %3$d 枚）。失敗すると、セットが空または未完了になる場合があります。";
+"%d screenshot set(s) already match App Store Connect and will be skipped." = "%d セットはすでに App Store Connect と一致しているため、スキップします。";
 
 "Only %d of %d keywords were confirmed created. Refresh the keyword list before retrying." = "%d / %d 件のキーワード作成を確認しました。再試行する前にキーワード一覧を更新してください。";
 
@@ -642,6 +644,8 @@
 "Connected to App Store Connect" = "App Store Connect に接続済み";
 "Connection test passed" = "接続テストに成功しました";
 "Using mock sample data" = "サンプルデータを使用中";
+"Connecting to App Store Connect…" = "App Store Connect に接続中…";
+"Loading your apps. This usually takes a few seconds." = "アプリを読み込んでいます。通常は数秒で完了します。";
 "Connected to Apple Ads" = "Apple Ads に接続済み";
 "Using sample Apple Ads data" = "Apple Ads のサンプルデータを使用中";
 "Over character limit" = "文字数の上限を超えています";

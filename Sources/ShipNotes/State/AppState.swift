@@ -48,19 +48,20 @@ final class AppState {
     var remoteScreenshotCountsByLocale: [String: Int] = [:]
     var isLoadingRemoteScreenshotCounts: Bool = false
 
+    /// Bumps `workspaceContentRevision` when a locale is added, removed or
+    /// reordered, or any local text changes. Compared pairwise without
+    /// building intermediate arrays: this runs on every keystroke.
     var localeNotes: [LocaleNote] = [] {
         didSet {
-            if oldValue.map(\.locale) != localeNotes.map(\.locale)
-                || oldValue.map(\.localText) != localeNotes.map(\.localText)
-            {
+            if !oldValue.elementsEqual(localeNotes, by: { $0.locale == $1.locale && $0.localText == $1.localText }) {
                 workspaceContentRevision &+= 1
             }
         }
     }
     var storeCopyLocales: [StoreCopyLocale] = [] {
         didSet {
-            if oldValue.map(\.locale) != storeCopyLocales.map(\.locale)
-                || oldValue.map(\.localMetadata) != storeCopyLocales.map(\.localMetadata)
+            if !oldValue.elementsEqual(
+                storeCopyLocales, by: { $0.locale == $1.locale && $0.localMetadata == $1.localMetadata })
             {
                 workspaceContentRevision &+= 1
             }
@@ -78,6 +79,12 @@ final class AppState {
     var pendingImportSelectedLocale: String?
 
     var isUsingMockData: Bool = true
+    /// Launch-time state for a returning user: saved credentials are being
+    /// loaded and connected, so neither sample data nor a live account is
+    /// installed yet. `isUsingMockData` stays true ("no live account") while
+    /// this is set; views check this flag first to show a neutral
+    /// connecting state instead of the sample-data UI.
+    var isRestoringSavedConnection: Bool = false
     var isLoadingRemote: Bool = false
     var isSyncing: Bool = false
     var isAIRunning: Bool = false
@@ -152,6 +159,16 @@ final class AppState {
 
     @ObservationIgnored var hasBootstrappedForLaunch = false
     @ObservationIgnored var appStoreConnectionRequestID: UUID?
+    /// Background icon lookup for the installed app list. Replaced (and the
+    /// old one cancelled) whenever a new list is installed.
+    @ObservationIgnored var appIconLookupTask: Task<Void, Never>?
+    /// Builds the client for credentials that arrive without an explicit
+    /// service (launch-time Keychain restore). Tests replace it so launch can
+    /// be exercised without network access.
+    @ObservationIgnored var makeAppStoreConnectService:
+        @MainActor (AppStoreConnectCredentials) -> any AppStoreConnectServicing = {
+            AppStoreConnectClient(credentials: $0)
+        }
     var pendingScreenshotProcessing: [String: PendingScreenshotProcessing] = [:]
     var isCheckingScreenshotProcessing = false
 
@@ -166,6 +183,20 @@ final class AppState {
     @ObservationIgnored var workspaceDraftReleaseBaselines: [String: String] = [:]
     @ObservationIgnored var workspaceDraftStoreCopyBaselines: [String: [String: String]] = [:]
     @ObservationIgnored var workspaceDraftScreenshotRestoreKey: WorkspaceDraftKey?
+    /// Workspace whose keystroke-driven capture is deferred to the debounced
+    /// save. Explicit save points capture immediately and clear it.
+    @ObservationIgnored var workspaceDraftPendingCaptureKey: WorkspaceDraftKey?
+    /// Content hashes of the last captured scan, reused while the scan's
+    /// assets are unchanged.
+    @ObservationIgnored var workspaceDraftScreenshotHashCache: WorkspaceDraftScreenshotHashCache?
+    /// Orders save results: a result older than the last applied one is
+    /// ignored, so a late background completion cannot undo a newer outcome.
+    @ObservationIgnored var workspaceDraftWriteSequence: UInt64 = 0
+    @ObservationIgnored var workspaceDraftAppliedWriteSequence: UInt64 = 0
+    /// The unmodified result of the last completed folder scan, tagged with
+    /// its scan request. Lets a version switch within the same app reuse it
+    /// instead of rescanning and rehashing the folder.
+    @ObservationIgnored var workspaceDraftReusableScreenshotScan: ReusableScreenshotScan?
 
     @ObservationIgnored let parser = ReleaseNotesParser()
     @ObservationIgnored let storeCopyParser = StoreCopyParser()

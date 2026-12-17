@@ -25,15 +25,16 @@ extension AppStoreConnectClient {
                 URLQueryItem(name: "fields[apps]", value: "name,bundleId"),
             ]
         )
-        let artworkURLs = await fetchArtworkURLs(forAppIds: resources.map(\.id))
+        // Icons come from `fetchAppIconURLs`, which callers start after the
+        // list is installed. Awaiting them here let a slow public iTunes
+        // endpoint hold back the whole app list.
         let apps = resources.map { resource in
             AppRecord(
                 id: resource.id,
                 name: resource.attributes?.name ?? "Untitled App",
                 bundleId: resource.attributes?.bundleId ?? "unknown.bundle",
                 platform: "App",
-                iconSystemName: "app",
-                iconURL: artworkURLs[resource.id]
+                iconSystemName: "app"
             )
         }
         return apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -92,7 +93,12 @@ extension AppStoreConnectClient {
     /// Best-effort icon lookup against the public iTunes endpoint. Icons are
     /// decoration, so every failure (offline, throttled, schema drift) degrades
     /// to "no icons" instead of failing the whole app list.
-    func fetchArtworkURLs(forAppIds appIds: [String]) async -> [String: URL] {
+    ///
+    /// Deliberately bypasses `performDataRequest`: the App Store Connect retry
+    /// policy (60 s timeout, up to three retries) is right for data the user
+    /// needs, but would keep an unreachable decoration endpoint busy for
+    /// minutes. One short attempt per batch is enough here.
+    func fetchAppIconURLs(forAppIds appIds: [String]) async -> [String: URL] {
         let ids = appIds.filter { !$0.isEmpty }
         guard !ids.isEmpty else { return [:] }
 
@@ -104,6 +110,8 @@ extension AppStoreConnectClient {
 
         var merged: [String: URL] = [:]
         for batch in batches {
+            // A superseded connection cancels its lookup; skip the rest.
+            if Task.isCancelled { break }
             var components = URLComponents(string: "https://itunes.apple.com/lookup")
             components?.queryItems = [
                 URLQueryItem(name: "id", value: batch.joined(separator: ",")),
@@ -112,8 +120,9 @@ extension AppStoreConnectClient {
             guard let url = components?.url else { continue }
 
             do {
-                let request = URLRequest(url: url)
-                let (data, response) = try await performDataRequest(request)
+                var request = URLRequest(url: url)
+                request.timeoutInterval = Self.artworkLookupTimeout
+                let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
                     throw AppStoreConnectClientError.invalidResponse
                 }
@@ -125,6 +134,7 @@ extension AppStoreConnectClient {
                     merged[String(trackId)] = artwork
                 }
             } catch {
+                if Task.isCancelled { break }
                 Logger.network.error("Error fetching artwork URLs: \(error.localizedDescription)")
                 // Best-effort: keep whatever earlier batches resolved.
             }
@@ -133,6 +143,7 @@ extension AppStoreConnectClient {
     }
 
     static let artworkLookupBatchSize = 200
+    static let artworkLookupTimeout: TimeInterval = 12
 }
 
 private struct ITunesLookupResponse: Decodable {

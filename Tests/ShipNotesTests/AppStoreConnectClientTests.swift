@@ -317,66 +317,66 @@ struct AppStoreConnectClientTests {
             try FileManager.default.copyItem(at: file, to: url)
             return url
         }
+        // Deletes and uploads within a set run concurrently, so requests are
+        // matched by method/path instead of a strict sequence. Phase ordering
+        // (all deletes -> confirmed empty -> uploads -> processing -> order)
+        // is still enforced.
+        let phase = ReplacementPhaseProbe()
         var routes = Array(Self.screenshotSetRoutes(oldScreenshotID: nil).prefix(1))
         routes.append { request in
             #expect(request.httpMethod == "GET")
             let items = (0..<oldCount).map { #"{"id":"old-\#($0)","type":"appScreenshots"}"# }.joined(separator: ",")
             return Self.jsonResponse(for: request, body: #"{"data":[\#(items)]}"#)
         }
-        for index in 0..<oldCount {
-            routes.append { request in
-                #expect(request.httpMethod == "DELETE")
-                #expect(request.url?.path == "/v1/appScreenshots/old-\(index)")
+        let dispatcher: StubURLProtocol.Route = { request in
+            let path = request.url?.path ?? ""
+            switch request.httpMethod {
+            case "DELETE":
+                #expect(phase.current == "deleting")
+                #expect(path.hasPrefix("/v1/appScreenshots/old-"))
+                phase.deleted(path)
                 return Self.emptyResponse(for: request, statusCode: 204)
-            }
-        }
-        routes.append { request in
-            #expect(request.httpMethod == "GET")
-            #expect(request.url?.path == "/v1/appScreenshotSets/set-1/appScreenshots")
-            return Self.jsonResponse(for: request, body: #"{"data":[]}"#)
-        }
-        for index in 0..<10 {
-            routes += [
-                { request in
-                    #expect(request.httpMethod == "POST")
-                    #expect(request.url?.path == "/v1/appScreenshots")
-                    return Self.jsonResponse(
-                        for: request,
-                        body: """
-                            {"data":{"id":"new-\(index)","type":"appScreenshots","attributes":{
-                            "uploadOperations":[{"method":"PUT","url":"https://upload.example.test/new-\(index)","offset":0,"length":5,"requestHeaders":[]}]}}}
-                            """)
-                },
-                { request in
-                    #expect(request.httpMethod == "PUT")
-                    #expect(request.url?.path == "/new-\(index)")
-                    return Self.emptyResponse(for: request, statusCode: 200)
-                },
-                { request in
-                    #expect(request.httpMethod == "PATCH")
-                    #expect(request.url?.path == "/v1/appScreenshots/new-\(index)")
-                    return Self.emptyResponse(for: request, statusCode: 204)
-                },
-            ]
-        }
-        routes += [
-            { request in
-                #expect(request.httpMethod == "GET")
+            case "GET" where phase.current == "deleting":
+                #expect(phase.deletedPaths.count == oldCount)
+                #expect(path == "/v1/appScreenshotSets/set-1/appScreenshots")
+                phase.advance(to: "uploading")
+                return Self.jsonResponse(for: request, body: #"{"data":[]}"#)
+            case "POST":
+                #expect(phase.current == "uploading")
+                #expect(path == "/v1/appScreenshots")
+                let data = request.httpBody ?? request.httpBodyStream.map { Self.readStream($0) } ?? Data()
+                let body = String(decoding: data, as: UTF8.self)
+                let index = try #require((0..<10).first { body.contains("new-\($0).png") })
+                return Self.jsonResponse(
+                    for: request,
+                    body: """
+                        {"data":{"id":"new-\(index)","type":"appScreenshots","attributes":{
+                        "uploadOperations":[{"method":"PUT","url":"https://upload.example.test/new-\(index)","offset":0,"length":5,"requestHeaders":[]}]}}}
+                        """)
+            case "PUT":
+                #expect(path.hasPrefix("/new-"))
+                return Self.emptyResponse(for: request, statusCode: 200)
+            case "PATCH" where path.hasPrefix("/v1/appScreenshots/"):
+                phase.committed(path)
+                return Self.emptyResponse(for: request, statusCode: 204)
+            case "GET":
+                #expect(phase.committedPaths.count == 10)
                 let items = (0..<10).map {
                     #"{"id":"new-\#($0)","type":"appScreenshots","attributes":{"assetDeliveryState":{"state":"COMPLETE"}}}"#
                 }.joined(separator: ",")
                 return Self.jsonResponse(for: request, body: #"{"data":[\#(items)]}"#)
-            },
-            { request in
+            default:
                 #expect(request.httpMethod == "PATCH")
-                #expect(request.url?.path == "/v1/appScreenshotSets/set-1/relationships/appScreenshots")
+                #expect(path == "/v1/appScreenshotSets/set-1/relationships/appScreenshots")
                 let data = request.httpBody ?? request.httpBodyStream.map { Self.readStream($0) } ?? Data()
                 let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
                 let resources = try #require(body["data"] as? [[String: String]])
                 #expect(resources.compactMap { $0["id"] } == (0..<10).map { "new-\($0)" })
                 return Self.emptyResponse(for: request, statusCode: 204)
-            },
-        ]
+            }
+        }
+        // old deletes + empty check + 10 x (POST, PUT, PATCH) + status + order.
+        routes += Array(repeating: dispatcher, count: oldCount + 1 + 30 + 2)
         let count = routes.count
         let session = URLSession(configuration: Self.stubConfiguration(routes: routes))
         defer { session.invalidateAndCancel() }
@@ -385,6 +385,7 @@ struct AppStoreConnectClientTests {
         )
         #expect(uploaded == 10)
         #expect(StubURLProtocol.requestCount == count)
+        #expect(Set(phase.deletedPaths) == Set((0..<oldCount).map { "/v1/appScreenshots/old-\($0)" }))
     }
 
     @Test func deletionFailureStopsBeforeCreatingNewScreenshots() async throws {
@@ -649,24 +650,20 @@ struct AppStoreConnectClientTests {
             return #"{"choices":[{"message":{"content":"\#(escaped)"}}]}"#
         }
         let folderPath = folder.path
-        let session = URLSession(
-            configuration: Self.stubConfiguration(routes: [
-                { request in
-                    let body = String(
-                        decoding: request.httpBody ?? request.httpBodyStream.map { Self.readStream($0) } ?? Data(),
-                        as: UTF8.self)
-                    #expect(body.components(separatedBy: "base64,").count - 1 == 12)
-                    #expect(!body.contains(folderPath))
-                    return Self.jsonResponse(for: request, body: answer("screenshot-1", locale: "ja"))
-                },
-                { request in
-                    let body = String(
-                        decoding: request.httpBody ?? request.httpBodyStream.map { Self.readStream($0) } ?? Data(),
-                        as: UTF8.self)
-                    #expect(body.components(separatedBy: "base64,").count - 1 == 1)
-                    return Self.jsonResponse(for: request, body: answer("screenshot-13", locale: "ko"))
-                },
-            ]))
+        // Both batches are in flight together, so either request may arrive
+        // first: answer by batch size instead of by arrival order.
+        let route: StubURLProtocol.Route = { request in
+            let body = String(
+                decoding: request.httpBody ?? request.httpBodyStream.map { Self.readStream($0) } ?? Data(),
+                as: UTF8.self)
+            let imageCount = body.components(separatedBy: "base64,").count - 1
+            #expect([12, 1].contains(imageCount))
+            #expect(!body.contains(folderPath))
+            return imageCount == 12
+                ? Self.jsonResponse(for: request, body: answer("screenshot-1", locale: "ja"))
+                : Self.jsonResponse(for: request, body: answer("screenshot-13", locale: "ko"))
+        }
+        let session = URLSession(configuration: Self.stubConfiguration(routes: [route, route]))
         let service = OpenAIScreenshotVisionAIService(
             urlSession: session,
             baseURL: URL(string: "https://vision.example.test/v1")!,
@@ -827,6 +824,19 @@ struct AppStoreConnectClientTests {
         )!
         return (response, Data())
     }
+}
+
+private final class ReplacementPhaseProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var phase = "deleting"
+    private var deletes: [String] = []
+    private var commits: [String] = []
+    var current: String { lock.withLock { phase } }
+    var deletedPaths: [String] { lock.withLock { deletes } }
+    var committedPaths: [String] { lock.withLock { commits } }
+    func advance(to next: String) { lock.withLock { phase = next } }
+    func deleted(_ path: String) { lock.withLock { deletes.append(path) } }
+    func committed(_ path: String) { lock.withLock { commits.append(path) } }
 }
 
 private final class StubURLProtocol: URLProtocol, @unchecked Sendable {

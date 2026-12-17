@@ -6,7 +6,13 @@ import Foundation
 
 protocol AppStoreConnectServicing: Sendable {
     func validateCredentials() async throws
+    /// App list without icons (`iconURL == nil`). Icons are decoration from a
+    /// different host and are resolved separately via `fetchAppIconURLs`, so a
+    /// slow lookup never holds back the list.
     func fetchApps() async throws -> [AppRecord]
+    /// Best-effort icon lookup keyed by app id. Never throws: any failure
+    /// degrades to fewer (or no) icons.
+    func fetchAppIconURLs(forAppIds appIds: [String]) async -> [String: URL]
     func fetchVersions(appId: String) async throws -> [ReleaseVersion]
     func fetchLocalizations(versionId: String) async throws -> [RemoteLocaleNote]
     func updateWhatsNew(localizationId: String, text: String) async throws -> RemoteLocaleNote
@@ -41,7 +47,7 @@ protocol AppStoreConnectServicing: Sendable {
 
     /// Replace the screenshots for one localization + App Store display type
     /// with the provided local files. Files are uploaded in the given order.
-    /// `onProgress` is called after each file finishes uploading (0-based index, total, fileName).
+    /// `onProgress` is called after each file finishes uploading (0-based completed count, total, fileName).
     @discardableResult
     func replaceScreenshots(
         localizationId: String, displayType: String, files: [URL], onProgress: (@Sendable (Int, Int, String) -> Void)?
@@ -60,6 +66,10 @@ protocol AppStoreConnectServicing: Sendable {
 }
 
 extension AppStoreConnectServicing {
+    /// Services without an icon source (sample data, test fakes) show the
+    /// placeholder symbol.
+    func fetchAppIconURLs(forAppIds appIds: [String]) async -> [String: URL] { [:] }
+
     func resumeScreenshotProcessing(_ reservation: ScreenshotProcessingReservation) async throws -> Int {
         // Existing clients/fakes that cannot inspect the queue must preserve
         // the pending state rather than incorrectly claim completion.

@@ -50,8 +50,7 @@ private let resourceBundle: Bundle = {
 private func localizedTemplate(for key: String) -> String {
     let preferred =
         LanguageManager.languageOverride
-        ?? LanguageManager.activeDefaults.string(forKey: LanguageManager.appStorageKey)
-        ?? ""
+        ?? LanguageManager.storedLanguageCache.value(in: LanguageManager.activeDefaults)
     if !preferred.isEmpty {
         // SwiftPM lowercases lproj directory names on case-insensitive filesystems,
         // so try the IANA-style code (zh-Hans) first then the lowercased form.
@@ -95,6 +94,10 @@ enum LanguageManager {
     private static let bundleCacheLock = NSLock()
     nonisolated(unsafe) private static var bundleCache: [String: Bundle?] = [:]
 
+    /// The stored UI-language code as `L()` sees it, cached because `L()`
+    /// runs inside every SwiftUI body. See `StoredLanguageCache`.
+    static let storedLanguageCache = StoredLanguageCache(key: appStorageKey)
+
     static func cachedBundle(for languageCode: String, in resourceBundle: Bundle) -> Bundle? {
         bundleCacheLock.lock()
         defer { bundleCacheLock.unlock() }
@@ -122,6 +125,9 @@ enum LanguageManager {
 
     static func setLanguage(_ option: LanguageOption) {
         activeDefaults.set(option.rawValue, forKey: appStorageKey)
+        // The change notification already invalidates; this makes the
+        // documented writer independent of how that notification is posted.
+        storedLanguageCache.invalidate()
         if option.rawValue.isEmpty {
             activeDefaults.removeObject(forKey: "AppleLanguages")
         } else {
@@ -147,5 +153,65 @@ enum LanguageManager {
             NSApp.terminate(nil)
         }
         #endif
+    }
+}
+
+/// Caches one `UserDefaults` string so `L()` does not read defaults on every
+/// call, while any write still takes effect on the next read.
+///
+/// - The cached value belongs to one `UserDefaults` instance (held strongly,
+///   so its identity cannot be reused); swapping `activeDefaults`, as tests
+///   do, re-reads from the new store.
+/// - Every in-process write to any `UserDefaults` posts
+///   `UserDefaults.didChangeNotification` synchronously on the writing
+///   thread before `set` returns; the observer drops the cache there. That
+///   covers writers that bypass `LanguageManager`, such as the
+///   `@AppStorage` language picker in General settings.
+/// - A generation counter stops a read that raced with a write from storing
+///   the value it read before the write.
+final class StoredLanguageCache: @unchecked Sendable {
+    private let key: String
+    private let lock = NSLock()
+    private var cached: (defaults: UserDefaults, value: String)?
+    private var generation = 0
+    private let notificationCenter: NotificationCenter
+    private var observer: (any NSObjectProtocol)?
+
+    init(key: String, notificationCenter: NotificationCenter = .default) {
+        self.key = key
+        self.notificationCenter = notificationCenter
+        observer = notificationCenter.addObserver(
+            forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            self?.invalidate()
+        }
+    }
+
+    deinit {
+        if let observer { notificationCenter.removeObserver(observer) }
+    }
+
+    func value(in defaults: UserDefaults) -> String {
+        lock.lock()
+        if let cached, cached.defaults === defaults {
+            lock.unlock()
+            return cached.value
+        }
+        let readGeneration = generation
+        lock.unlock()
+
+        let value = defaults.string(forKey: key) ?? ""
+
+        lock.lock()
+        if generation == readGeneration { cached = (defaults, value) }
+        lock.unlock()
+        return value
+    }
+
+    func invalidate() {
+        lock.lock()
+        generation &+= 1
+        cached = nil
+        lock.unlock()
     }
 }

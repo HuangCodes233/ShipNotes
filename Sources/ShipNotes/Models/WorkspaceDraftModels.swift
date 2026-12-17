@@ -31,9 +31,33 @@ struct WorkspaceDraft: Codable, Sendable {
     var screenshotLocaleOverrides: [String: String] = [:]
     var screenshotSharedAssetIDs: Set<String> = []
     var screenshotOrderByGroup: [String: [String]] = [:]
+
+    /// True when the draft holds anything a user could lose: edited text, a
+    /// remembered import source, or a screenshot folder (with its
+    /// classifications). Not encoded; derived from the stored fields.
+    var carriesContent: Bool {
+        !releaseNotes.isEmpty || !storeCopy.isEmpty || screenshotFolder != nil
+            || releaseSourceURL != nil || storeCopySourceURL != nil
+    }
 }
 
 struct WorkspaceDraftDocument: Codable, Sendable {
     var schemaVersion = 1
     var drafts: [WorkspaceDraft] = []
+}
+
+/// Asset-id → content-hash map for the scan it was built from. `assets`
+/// compares in O(1) while the scan's asset array is the same buffer.
+struct WorkspaceDraftScreenshotHashCache {
+    let assets: [ScreenshotAsset]
+    let hashes: [String: String]
+}
+
+/// A completed scan exactly as the scanner returned it (before any AI
+/// locale assignment rewrote asset locales), for the scan request that
+/// produced it.
+struct ReusableScreenshotScan {
+    let requestID: UUID
+    let folder: URL
+    let scan: ScreenshotScan
 }

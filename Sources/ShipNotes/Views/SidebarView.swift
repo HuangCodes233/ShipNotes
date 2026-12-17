@@ -13,6 +13,12 @@ struct SidebarView: View {
         }
     }
 
+    /// The app list is on its way: a live request, or launch restoring saved
+    /// credentials (which spends its first moments reading the Keychain).
+    private var isLoadingApps: Bool {
+        state.isLoadingRemote || state.isRestoringSavedConnection
+    }
+
     var body: some View {
         @Bindable var state = state
 
@@ -60,7 +66,7 @@ struct SidebarView: View {
 
             ScrollView {
                 LazyVStack(spacing: 3) {
-                    if state.apps.isEmpty && !state.isLoadingRemote {
+                    if state.apps.isEmpty && !isLoadingApps {
                         VStack(spacing: 8) {
                             Image(systemName: "square.stack.3d.up.slash")
                                 .font(.system(size: 28))
@@ -71,7 +77,7 @@ struct SidebarView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 40)
-                    } else if filteredApps.isEmpty && !state.isLoadingRemote {
+                    } else if filteredApps.isEmpty && !isLoadingApps {
                         Text(L("No matching apps"))
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -96,7 +102,7 @@ struct SidebarView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .overlay(alignment: .top) {
-                if state.isLoadingRemote {
+                if isLoadingApps {
                     ProgressView()
                         .controlSize(.small)
                         .padding(.top, 8)
@@ -144,24 +150,23 @@ struct SidebarView: View {
     private var accountHeader: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: state.isUsingMockData ? "key.slash" : "key.fill")
+                Image(systemName: state.isRestoringSavedConnection || !state.isUsingMockData ? "key.fill" : "key.slash")
                     .foregroundStyle(.tint)
-                Text(state.accounts.first?.name ?? L("No account"))
-                    .font(.headline)
+                Text(
+                    state.accounts.first?.name
+                        ?? (state.isRestoringSavedConnection ? L("App Store Connect") : L("No account"))
+                )
+                .font(.headline)
                 Spacer()
 
-                // Status Pill
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(state.isUsingMockData ? Color.orange : Color.green)
-                        .frame(width: 6, height: 6)
-                    Text(state.isUsingMockData ? L("MOCK") : L("LIVE"))
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(state.isUsingMockData ? Color.orange : Color.green)
+                if state.isRestoringSavedConnection {
+                    // Neither MOCK nor LIVE is true yet.
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel(L("Connecting to App Store Connect…"))
+                } else {
+                    statusPill
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background((state.isUsingMockData ? Color.orange : Color.green).opacity(0.12), in: Capsule())
 
                 if state.isAIConfigured {
                     Image(systemName: state.isAIRunning ? "sparkles.rectangle.stack.fill" : "sparkles")
@@ -171,8 +176,11 @@ struct SidebarView: View {
                 }
             }
             Text(
-                state.accounts.first.map { state.isUsingMockData ? L(state.connectionStatus) : L("Key %@", $0.keyId) }
-                    ?? L("Add an API key to begin")
+                state.isRestoringSavedConnection
+                    ? L(state.connectionStatus)
+                    : state.accounts.first.map {
+                        state.isUsingMockData ? L(state.connectionStatus) : L("Key %@", $0.keyId)
+                    } ?? L("Add an API key to begin")
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -187,6 +195,20 @@ struct SidebarView: View {
         .padding(.horizontal, 16)
         .padding(.top, 12)
         .padding(.bottom, 8)
+    }
+
+    private var statusPill: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(state.isUsingMockData ? Color.orange : Color.green)
+                .frame(width: 6, height: 6)
+            Text(state.isUsingMockData ? L("MOCK") : L("LIVE"))
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(state.isUsingMockData ? Color.orange : Color.green)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background((state.isUsingMockData ? Color.orange : Color.green).opacity(0.12), in: Capsule())
     }
 
 }

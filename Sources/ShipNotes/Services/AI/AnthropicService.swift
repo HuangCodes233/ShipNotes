@@ -1,8 +1,19 @@
 import Foundation
 
 /// Anthropic Messages API client. Uses forced tool-use to guarantee
-/// structured JSON output, and prompt caching on the system prompt to keep
-/// per-call cost negligible (~$0.005 per release-notes file).
+/// structured JSON output.
+///
+/// Prompt caching: only `translate` marks its prefix (tool definition +
+/// system prompt) with `cache_control`, because it is the only call that
+/// sends an identical prefix several times within seconds (one request per
+/// target locale). Anthropic caches a prefix only once it reaches a
+/// per-model minimum, 512 to 4096 tokens (4096 on the default Claude Haiku
+/// 4.5). These prefixes range from a few hundred tokens (translate) to about
+/// 1.5K (release-notes parsing), so on the default model nothing is cached
+/// and the marker is a no-op; on a model with a low minimum the translate
+/// prefix may qualify, and later locales then read it back. The other calls
+/// run once per user action: a marker there would at best pay the
+/// cache-write premium for a prefix nobody reads again.
 struct AnthropicService: AIService {
     static let defaultBaseURL = URL(string: "https://api.anthropic.com")!
     static let defaultModel = "claude-haiku-4-5"
@@ -83,7 +94,6 @@ struct AnthropicService: AIService {
                 [
                     "type": "text",
                     "text": systemPrompt,
-                    "cache_control": ["type": "ephemeral"],
                 ]
             ],
             "tools": [
@@ -144,6 +154,7 @@ struct AnthropicService: AIService {
             "model": model,
             "max_tokens": 4096,
             "temperature": 0,
+            // See the type comment: the only prefix worth caching.
             "system": [
                 [
                     "type": "text",
@@ -237,7 +248,6 @@ struct AnthropicService: AIService {
                 [
                     "type": "text",
                     "text": systemPrompt,
-                    "cache_control": ["type": "ephemeral"],
                 ]
             ],
             "tools": [
@@ -303,7 +313,6 @@ struct AnthropicService: AIService {
                 [
                     "type": "text",
                     "text": systemPrompt,
-                    "cache_control": ["type": "ephemeral"],
                 ]
             ],
             "tools": [

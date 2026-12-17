@@ -469,11 +469,46 @@ extension AppState {
             }
         }
 
+        // Skip sets App Store Connect already holds byte for byte, in order:
+        // replacing them would only delete, re-upload and re-process the same
+        // files, leaving the set empty in between. Hashing reads every local
+        // file, so it runs off the main actor and only for slots whose remote
+        // metadata (count, checksums, processing state) allows a match.
+        var comparedSlots: [(locale: Int, slot: Int)] = []
+        var comparisons: [ScreenshotSetComparison] = []
+        for (localeIndex, localePlan) in localePlans.enumerated() {
+            for (slotIndex, slotPlan) in localePlan.slots.enumerated() where slotPlan.mayAlreadyMatchRemote {
+                comparedSlots.append((localeIndex, slotIndex))
+                comparisons.append(
+                    .init(remote: slotPlan.remoteScreenshots, localFiles: slotPlan.localAssets.map(\.url)))
+            }
+        }
+        if !comparisons.isEmpty {
+            let matches = await Self.screenshotSetsMatchingRemote(comparisons)
+            guard !Task.isCancelled, screenshotPreviewRequestID == requestID,
+                selectedAppId == requestedAppId,
+                selectedVersionId == requestedVersionId
+            else { return }
+            // A cancelled comparison returns a prefix; zip leaves the rest
+            // marked for replacement.
+            for (position, isMatch) in zip(comparedSlots, matches) where isMatch {
+                localePlans[position.locale].slots[position.slot].isAlreadyUpToDate = true
+            }
+        }
+
         if !failures.isEmpty {
             setError(failures.joined(separator: "\n"), category: .appStoreConnect, isRetryable: true)
         }
-        guard !localePlans.isEmpty else {
-            if failures.isEmpty {
+        // Locales whose sets are all up to date stay in the plan so the run
+        // records them as skipped, but they alone don't make a preview.
+        guard localePlans.contains(where: { !$0.replacingSlots.isEmpty }) else {
+            if localePlans.contains(where: { $0.upToDateSlotCount > 0 }) {
+                screenshotUploadSummary = L(
+                    "All selected screenshot sets already match App Store Connect. Nothing to upload.")
+                if failures.isEmpty {
+                    clearLastErrorPreservingWorkspaceDraftError()
+                }
+            } else if failures.isEmpty {
                 setError(L("No uploadable screenshots found."))
             }
             return
@@ -642,6 +677,11 @@ extension AppState {
         localeCount: Int
     ) async -> LocaleUploadResult {
         let locale = localePlan.locale
+        // Every set already matches App Store Connect: nothing to change, and
+        // no localization needs to be created.
+        guard !localePlan.replacingSlots.isEmpty else {
+            return .skipped(locale: locale)
+        }
         guard !isBlocked else {
             return .blockingIssue(locale: locale)
         }
@@ -684,6 +724,9 @@ extension AppState {
                     )
                 )
 
+                // Files of one set finish out of order; the client reports a
+                // completed count. Never let a late update move the banner back.
+                let progressMark = ScreenshotUploadProgressMark()
                 do {
                     localeUploadCount += try await service.replaceScreenshots(
                         localizationId: localizationId,
@@ -691,7 +734,10 @@ extension AppState {
                         files: assets.map(\.url),
                         onProgress: { [weak self] index, total, _ in
                             Task { @MainActor [weak self] in
-                                guard let self, self.screenshotUploadRequestID == uploadID else { return }
+                                guard let self, self.screenshotUploadRequestID == uploadID,
+                                    index > progressMark.shownIndex
+                                else { return }
+                                progressMark.shownIndex = index
                                 self.screenshotUploadActivity = AIActivity(
                                     startedAt: startedAt,
                                     message: L(
@@ -735,6 +781,18 @@ extension AppState {
                 error: error.localizedDescription,
                 hadRemoteContent: replacedSlotWithRemoteContent
             )
+        }
+    }
+
+    /// Checksums of each compared set's local files against its remote set,
+    /// in input order. Runs off the main actor with bounded concurrency; a
+    /// cancelled caller receives only a prefix (missing entries mean replace).
+    nonisolated static func screenshotSetsMatchingRemote(
+        _ comparisons: [ScreenshotSetComparison],
+        maxConcurrent: Int = 4
+    ) async -> [Bool] {
+        await mapConcurrently(comparisons, maxConcurrent: maxConcurrent) { comparison in
+            comparison.localFilesMatchRemote()
         }
     }
 
@@ -888,4 +946,43 @@ extension AppState {
         issues.contains { $0.locale == locale && $0.severity == .error }
     }
 
+}
+
+/// One slot's remote screenshots (display order) and local files (upload
+/// order), compared to decide whether the slot can be skipped.
+struct ScreenshotSetComparison: Sendable {
+    var remote: [RemoteScreenshot]
+    var localFiles: [URL]
+
+    /// Conservative: any missing checksum, unfinished asset, size or digest
+    /// mismatch, unreadable file, or cancellation means "replace". Blocking
+    /// file I/O; call off the main actor.
+    func localFilesMatchRemote() -> Bool {
+        guard !localFiles.isEmpty, remote.count == localFiles.count else { return false }
+        var expectedChecksums: [String] = []
+        for (screenshot, fileURL) in zip(remote, localFiles) {
+            guard screenshot.isDeliveryComplete,
+                let checksum = screenshot.sourceFileChecksum, !checksum.isEmpty
+            else { return false }
+            // Prefilter on size before reading any file content.
+            if let remoteSize = screenshot.fileSize {
+                let localSize = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
+                guard localSize == remoteSize else { return false }
+            }
+            expectedChecksums.append(checksum)
+        }
+        for (checksum, fileURL) in zip(expectedChecksums, localFiles) {
+            guard !Task.isCancelled,
+                let local = try? AppStoreConnectClient.md5Hex(contentsOf: fileURL),
+                local.caseInsensitiveCompare(checksum) == .orderedSame
+            else { return false }
+        }
+        return true
+    }
+}
+
+/// Highest progress index shown for one set's upload.
+@MainActor
+private final class ScreenshotUploadProgressMark {
+    var shownIndex = -1
 }
